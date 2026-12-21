@@ -95,7 +95,9 @@ pub fn send(
         done = start + item.size;
     }
 
-    channel.send(Kind::End, &[])?;
+    if let Err(error) = channel.send(Kind::End, &[]) {
+        return Err(remote_reason(&mut channel, error));
+    }
     match channel.receive()? {
         (Kind::Saved, _) => Ok(sent),
         (Kind::Abort, reason) => Err(aborted(reason)),

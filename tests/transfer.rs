@@ -186,9 +186,12 @@ fn the_sender_learns_why_the_receiver_stopped() {
     let downloads = pair.root.join("downloads");
     fs::remove_dir_all(&downloads).unwrap();
     fs::write(&downloads, b"not a folder").unwrap();
-    let path = pair.file("big.bin", &noise(20_000_000));
-    let error = pair.send(&[path]).unwrap_err().to_string();
-    assert!(error.contains("The other device stopped: Can't write to"), "{error}");
+    // Whether that happens mid-file or when everything has already been sent.
+    for size in [20_000_000, 10] {
+        let path = pair.file("file.bin", &noise(size));
+        let error = pair.send(&[path]).unwrap_err().to_string();
+        assert!(error.contains("The other device stopped: Can't write to"), "{error}");
+    }
 }
 
 #[test]
