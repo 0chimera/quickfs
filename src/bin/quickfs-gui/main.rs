@@ -12,11 +12,11 @@ use fltk::enums::{Cursor, Event as Ui, Font, FrameType, Key};
 use fltk::prelude::*;
 use fltk::{dialog, frame, input, window};
 use paint::{HEIGHT, Hit, WIDTH};
-use quickfs::config::Config;
+use quickfs::config::{Config, Role};
 use quickfs::discovery::Network;
 use quickfs::receive::{self, Event};
 use quickfs::send;
-use state::{Action, App, Message, Row, Throttle, post, watch, work};
+use state::{Action, App, Field, Message, Page, Row, Throttle, post, watch, work};
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -43,7 +43,7 @@ fn main() {
         }
     };
 
-    let network = Arc::new(Network::join(config.internet));
+    let network = Arc::new(Network::join(&config));
     let (messages, inbox) = channel();
     let (jobs, queue) = channel();
     let cancel = Arc::new(AtomicBool::new(false));
@@ -92,9 +92,19 @@ fn main() {
     window.set_callback({
         let state = state.clone();
         move |window| {
-            let question = "A transfer is still running. Quit and stop it?";
-            let busy = state.borrow().busy();
-            if !busy || dialog::choice2_default(question, "Keep going", "Quit", "") == Some(1) {
+            let question = {
+                let app = state.borrow();
+                let members = || app.config.members().is_ok_and(|members| !members.is_empty());
+                if app.busy() {
+                    Some("A transfer is still running. Quit and stop it?")
+                } else if app.config.role == Role::Server && members() {
+                    Some("Other devices use this one as their server. Quit anyway?")
+                } else {
+                    None
+                }
+            };
+            let quit = |question| dialog::choice2_default(question, "Keep going", "Quit", "");
+            if question.is_none_or(|question| quit(question) == Some(1)) {
                 window.hide();
             }
         }
@@ -131,7 +141,7 @@ fn main() {
             if question {
                 // Someone is waiting for an answer, so come to the front.
                 entry.hide();
-                state.borrow_mut().adding = false;
+                state.borrow_mut().editing = None;
                 window.show();
             }
         }
@@ -164,10 +174,17 @@ fn style_entry(entry: &mut input::Input, state: &Rc<RefCell<App>>) {
         entry.hide();
         app.theme.muted
     };
-    entry.draw(move |entry| {
-        if entry.value().is_empty() {
-            let area = draw::Area { x: entry.x(), y: entry.y(), w: entry.w(), h: entry.h() };
-            text("Enter its ID", TEXT, 14, muted, area.x + 4, baseline(&area, 14));
+    entry.draw({
+        let state = state.clone();
+        move |entry| {
+            if entry.value().is_empty() {
+                let area = draw::Area { x: entry.x(), y: entry.y(), w: entry.w(), h: entry.h() };
+                let hint = match state.borrow().editing {
+                    Some(Field::Server) => "Its address, or empty for none",
+                    _ => "Enter its ID",
+                };
+                text(hint, TEXT, 14, muted, area.x + 4, baseline(&area, 14));
+            }
         }
     });
     let state = state.clone();
@@ -177,12 +194,21 @@ fn style_entry(entry: &mut input::Input, state: &Rc<RefCell<App>>) {
             return false;
         }
         let mut app = state.borrow_mut();
-        if key == Key::Escape || entry.value().trim().is_empty() {
-            app.adding = false;
-        } else if let Err(e) = app.add_typed(&entry.value()) {
+        let typed = entry.value();
+        let result = match app.editing {
+            Some(Field::Server) if key != Key::Escape => app.set_server(&typed),
+            Some(Field::DeviceId) if key != Key::Escape && !typed.trim().is_empty() => {
+                app.add_typed(&typed)
+            }
+            _ => {
+                app.editing = None;
+                Ok(())
+            }
+        };
+        if let Err(e) = result {
             app.warn(e.to_string());
         }
-        let done = !app.adding;
+        let done = app.editing.is_none();
         // Hiding moves the focus, which calls `handle` below.
         drop(app);
         if done {
@@ -235,7 +261,11 @@ fn handle(
         Ui::Push => {
             repaint(canvas);
             // Whatever is clicked, the text field is done.
-            app.adding = hit == Hit::AddById;
+            app.editing = match hit {
+                Hit::AddById => Some(Field::DeviceId),
+                Hit::Server if app.config.role == Role::Client => Some(Field::Server),
+                _ => None,
+            };
             drop(app);
             entry.hide();
             click(canvas, hit, state, entry);
@@ -243,19 +273,24 @@ fn handle(
         }
         Ui::MouseWheel => {
             let step = app::event_dy_value().signum() as isize;
-            if app.settings_open {
-                let last = app.allowed.len() - layout.allowed.len();
-                app.first_allowed = app.first_allowed.saturating_add_signed(step).min(last);
-            } else {
-                let last = app.rows.len() - layout.rows.len();
-                app.first_row = app.first_row.saturating_add_signed(step).min(last);
+            match app.page {
+                Page::Devices => {
+                    let last = app.rows.len() - layout.rows.len();
+                    app.first_row = app.first_row.saturating_add_signed(step).min(last);
+                }
+                Page::Settings => {
+                    let last = app.entries.len() - layout.entries.len();
+                    app.first_entry = app.first_entry.saturating_add_signed(step).min(last);
+                }
+                Page::Network => {}
             }
             repaint(canvas);
             true
         }
         Ui::KeyDown => {
             match app::event_key() {
-                Key::Escape if app.settings_open => app.settings_open = false,
+                Key::Escape if app.page != Page::Devices => app.page = Page::Devices,
+                _ if app.page != Page::Devices => return false,
                 Key::Up => app.select_next(-1, layout.rows.len()),
                 Key::Down => app.select_next(1, layout.rows.len()),
                 Key::Enter if app.device().is_some() && app.sending.is_none() => {
@@ -269,7 +304,7 @@ fn handle(
         }
         Ui::DndEnter | Ui::DndDrag => {
             app.dragging = true;
-            app.settings_open = false;
+            app.page = Page::Devices;
             // Dropping straight onto a device works too.
             if let Some(row) = row {
                 app.select(row);
@@ -300,33 +335,38 @@ fn click(canvas: &frame::Frame, hit: Hit, state: &Rc<RefCell<App>>, entry: &mut 
         Hit::Nothing => {}
         Hit::Settings => {
             let mut app = state.borrow_mut();
-            app.settings_open = !app.settings_open;
+            app.page = if app.page == Page::Devices { Page::Settings } else { Page::Devices };
         }
-        Hit::CopyId => {
-            let mut app = state.borrow_mut();
-            app::copy(&app.config.id.to_string());
-            app.copied = Some(Instant::now());
-            let canvas = canvas.clone();
-            app::add_timeout3(1.6, move |_| repaint(&canvas));
-        }
+        Hit::Network => state.borrow_mut().page = Page::Network,
+        Hit::Node(index) => state.borrow_mut().open_node(index),
+        Hit::CopyId => copy(canvas, hit, state),
         Hit::Row(row) => {
             let mut app = state.borrow_mut();
             match app.rows[row].clone() {
-                Row::Nearby { device, .. } => app.ask(device, false),
+                Row::Found { device, .. } => app.ask(device, false),
                 _ => app.select(row),
             }
         }
         Hit::RemoveRow(row) => state.borrow_mut().remove(row),
         Hit::AddById => {
-            let area = {
-                let app = state.borrow();
-                app.layout(canvas.w(), canvas.h()).add
-            };
-            entry.resize(area.x + 7, area.y + 4, area.w - 14, area.h - 12);
-            entry.set_value("");
-            entry.show();
-            let _ = entry.take_focus();
+            let area = state.borrow().layout(canvas.w(), canvas.h()).add;
+            edit(entry, draw::Area { h: area.h - 4, ..area }, "");
         }
+        Hit::Server => {
+            let (role, area, server) = {
+                let app = state.borrow();
+                let area = app.layout(canvas.w(), canvas.h()).server;
+                (app.config.role, area, app.config.server.clone())
+            };
+            match role {
+                Role::Server => copy(canvas, hit, state),
+                Role::Client => {
+                    edit(entry, area, &server.map(|s| s.to_string()).unwrap_or_default());
+                }
+            }
+        }
+        Hit::Role(role) => state.borrow_mut().set_role(role),
+        Hit::TakeBack(letter) => state.borrow_mut().take_back(letter),
         Hit::Drop => {
             let paths = choose(dialog::NativeFileChooserType::BrowseMultiFile, None);
             if !paths.is_empty() {
@@ -357,9 +397,31 @@ fn click(canvas: &frame::Frame, hit: Hit, state: &Rc<RefCell<App>>, entry: &mut 
             }
         }
         Hit::Internet => state.borrow_mut().toggle_internet(),
-        Hit::Disallow(index) => state.borrow_mut().disallow(index),
+        Hit::RemoveEntry(index) => state.borrow_mut().remove_entry(index),
     }
     repaint(canvas);
+}
+
+/// Puts the text field into a box.
+fn edit(entry: &mut input::Input, area: draw::Area, value: &str) {
+    entry.resize(area.x + 7, area.y + 4, area.w - 14, area.h - 8);
+    entry.set_value(value);
+    entry.show();
+    let _ = entry.take_focus();
+    let _ = entry.set_position(value.len() as i32);
+    let _ = entry.set_mark(0);
+}
+
+/// Copies this device's ID, or its address as a server, and says so for a while.
+fn copy(canvas: &frame::Frame, hit: Hit, state: &Rc<RefCell<App>>) {
+    let mut app = state.borrow_mut();
+    match hit {
+        Hit::Server => app::copy(&format!("{}@{}", app.config.id, app.address.0)),
+        _ => app::copy(&app.config.id.to_string()),
+    }
+    app.copied = Some((hit, Instant::now()));
+    let canvas = canvas.clone();
+    app::add_timeout3(1.6, move |_| repaint(&canvas));
 }
 
 /// Opens the system's dialog for choosing files or a folder.

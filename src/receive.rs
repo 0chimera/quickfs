@@ -7,10 +7,12 @@
 //! file or folder moves into place once it is complete, so nothing half
 //! finished ever shows up, and existing files are never overwritten.
 
-use crate::config::Config;
+use crate::client::Listener;
+use crate::config::{Config, Pending, Role};
 use crate::discovery::Network;
 use crate::id::DeviceId;
 use crate::send::{EXECUTABLE, FOLDER};
+use crate::server::Server;
 use crate::wire::{ANSWER_TIMEOUT, Channel, Kind, Link};
 use crate::{Result, printable};
 use std::collections::HashMap;
@@ -23,11 +25,11 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const MAX_CONNECTIONS: usize = 64;
+const MAX_CONNECTIONS: usize = 256;
 /// How often a sender elsewhere hears how much arrived: whatever comes first.
 /// It stops to wait for that, so it must hear before it did.
-const REPORT_INTERVAL: Duration = Duration::from_millis(200);
-const REPORT_BYTES: u64 = 128 << 10;
+pub(crate) const REPORT_INTERVAL: Duration = Duration::from_millis(200);
+pub(crate) const REPORT_BYTES: u64 = 128 << 10;
 const TEMPORARY: &str = ".quickfs-";
 /// Questions waiting for an answer at once. More are refused, so that nobody
 /// can bury this device in them.
@@ -37,11 +39,12 @@ const QUIET_TIME: Duration = Duration::from_secs(30);
 
 #[derive(Debug)]
 pub enum Event {
-    /// May this device send files here? Say so through `answer`. A yes is
+    /// May this device do what it wants? Say so through `answer`. A yes is
     /// remembered.
     Asked {
         id: DeviceId,
         name: String,
+        wants: Wants,
         answer: mpsc::Sender<bool>,
     },
     /// The device that asked is gone, so the question is moot.
@@ -62,6 +65,20 @@ pub enum Event {
     Failed {
         reason: String,
     },
+    /// Files that waited on the server were taken by the device they were for,
+    /// or refused.
+    Settled {
+        pending: Pending,
+        delivered: bool,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Wants {
+    /// To send files here.
+    Send,
+    /// To use this device as its server.
+    Server,
 }
 
 /// Called with a number identifying the transfer, from any thread.
@@ -85,17 +102,37 @@ pub fn start(config: Config, network: &Network, handler: Handler) -> Result<()> 
     let config = Arc::new(config);
     let id = config.id;
     let open = Arc::new(AtomicUsize::new(0));
-    let gate = Arc::new(Gate::default());
+    let host = Arc::new(Host {
+        server: Server::new((*config).clone()),
+        gate: Gate::default(),
+        config,
+        handler,
+    });
+    network.server.listen({
+        let (host, letters) = (host.clone(), host.clone());
+        let settled = host.handler.clone();
+        Listener {
+            on_link: Box::new(move |link| {
+                if let Ok(channel) = Channel::accept(link, &host.config) {
+                    host.welcome(channel);
+                }
+            }),
+            on_letter: Box::new(move |channel| letters.welcome(channel)),
+            on_settled: Box::new(move |pending, delivered| {
+                settled(next_number(), Event::Settled { pending, delivered });
+            }),
+        }
+    });
     let welcome = Arc::new(move |link: Link| {
         if open.load(Ordering::Relaxed) >= MAX_CONNECTIONS {
             return;
         }
         let slot = Slot::take(&open);
-        let (config, handler, gate) = (config.clone(), handler.clone(), gate.clone());
+        let host = host.clone();
         std::thread::spawn(move || {
             let _slot = slot;
-            if let Ok(channel) = Channel::accept(link, &config) {
-                receive(channel, &config, &handler, &gate);
+            if let Ok(channel) = Channel::accept(link, &host.config) {
+                host.welcome(channel);
             }
         });
     });
@@ -130,140 +167,176 @@ impl Drop for Slot {
     }
 }
 
-/// Lets a device in if it is allowed, or if someone here says so now.
+/// Asks someone here whether a device may do something.
 #[derive(Default)]
-struct Gate {
+pub(crate) struct Gate {
     questions: Arc<AtomicUsize>,
     refused: Mutex<HashMap<DeviceId, Instant>>,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Answer {
+    Yes,
+    No,
+    /// Nobody was there, or the device gave up.
+    None,
+}
+
 impl Gate {
-    fn admits(
+    pub fn ask(
         &self,
         channel: &mut Channel,
-        config: &Config,
         name: &str,
+        wants: Wants,
         emit: &dyn Fn(Event),
-    ) -> bool {
+    ) -> Answer {
         let id = channel.peer;
-        if config.is_allowed(id) {
-            return true;
-        }
         {
             let mut refused = self.refused.lock().unwrap();
             refused.retain(|_, since| since.elapsed() < QUIET_TIME);
-            if refused.contains_key(&id) || self.questions.load(Ordering::Relaxed) >= MAX_QUESTIONS
-            {
-                return false;
+            if refused.contains_key(&id) {
+                return Answer::No;
             }
+        }
+        if self.questions.load(Ordering::Relaxed) >= MAX_QUESTIONS {
+            return Answer::None;
         }
         let _slot = Slot::take(&self.questions);
         let (answer, answered) = mpsc::channel();
-        emit(Event::Asked { id, name: name.to_string(), answer });
+        emit(Event::Asked { id, name: name.to_string(), wants, answer });
         let asked = Instant::now();
         loop {
             match answered.recv_timeout(Duration::from_millis(100)) {
-                Ok(true) => {
-                    let _ = config.allow(id, name);
-                    return true;
-                }
+                Ok(true) => return Answer::Yes,
                 Ok(false) => {
                     self.refused.lock().unwrap().insert(id, Instant::now());
-                    return false;
+                    return Answer::No;
                 }
-                Err(mpsc::RecvTimeoutError::Disconnected) => return false,
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Answer::None,
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
             }
             // It has nothing to say before it gets an answer, except goodbye.
             let gone = channel.has_incoming().unwrap_or(true);
             if gone || asked.elapsed() > ANSWER_TIMEOUT {
                 emit(Event::Withdrawn);
-                return false;
+                return Answer::None;
             }
         }
     }
 }
 
-fn receive(mut channel: Channel, config: &Config, handler: &Handler, gate: &Gate) {
+fn next_number() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(0);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
 
-    let offer = match channel.receive() {
-        Ok((Kind::Offer, body)) => match parse_offer(body) {
-            Some(offer) => Some(offer),
-            None => return,
-        },
-        Ok((Kind::Ask, _)) => None,
-        // Hanging up right after the handshake is how devices check on each other.
-        _ => return,
-    };
+/// Everything needed to deal with devices that connect to this one.
+struct Host {
+    config: Arc<Config>,
+    handler: Handler,
+    gate: Gate,
+    server: Server,
+}
 
-    let transfer = NEXT.fetch_add(1, Ordering::Relaxed);
-    let emit = |event| handler(transfer, event);
-    let known = config.devices().unwrap_or_default();
-    let known = known.into_iter().find(|d| d.id == channel.peer);
-    let from = match known {
-        Some(device) => device.name,
-        None if channel.peer_name.trim().is_empty() => channel.peer.to_string(),
-        None => channel.peer_name.clone(),
-    };
-
-    let answer = if gate.admits(&mut channel, config, &from, &emit) { Kind::Yes } else { Kind::No };
-    if channel.send(answer, &[]).is_err() || answer == Kind::No {
-        return;
-    }
-    let Some((files, total)) = offer else { return };
-    emit(Event::Started { from, files, total });
-
-    let downloads = config.latest().downloads;
-    let mut inbox = match Inbox::create(&downloads) {
-        Ok(inbox) => inbox,
-        Err(e) => {
-            let reason = format!("Can't write to {}: {e}", downloads.display());
-            channel.abort(&reason);
-            return emit(Event::Failed { reason });
-        }
-    };
-    let mut reported = (Instant::now(), 0);
-    loop {
+impl Host {
+    fn welcome(&self, mut channel: Channel) {
         let (kind, body) = match channel.receive() {
-            Ok(message) => message,
-            Err(e) => return emit(Event::Failed { reason: e.to_string() }),
+            Ok((kind, body)) => (kind, body.to_vec()),
+            // Hanging up right after the handshake is how devices check on
+            // each other.
+            Err(_) => return,
         };
-        let step = match kind {
-            Kind::File => inbox.open(body),
-            Kind::Data => inbox.write(body),
-            Kind::End => inbox.finish(),
-            Kind::Abort => {
-                let reason = printable(&String::from_utf8_lossy(body));
+        let number = next_number();
+        let emit = |event| (self.handler)(number, event);
+        if !Server::understands(kind) || channel.is_letter() {
+            self.receive(channel, kind, &body, &emit);
+        } else if self.config.latest().role == Role::Server {
+            let _ = self.server.serve(channel, kind, &body, &emit);
+        } else {
+            channel.abort("That device isn't set up as a server");
+        }
+    }
+
+    fn receive(&self, mut channel: Channel, kind: Kind, body: &[u8], emit: &dyn Fn(Event)) {
+        let config = &self.config;
+        let offer = match (kind, parse_offer(body)) {
+            (Kind::Offer, Some(offer)) => Some(offer),
+            (Kind::Ask, _) => None,
+            _ => return,
+        };
+        let known = config.devices().unwrap_or_default();
+        let known = known.into_iter().find(|d| d.id == channel.peer);
+        let from = match known {
+            Some(device) => device.name,
+            None if channel.peer_name.trim().is_empty() => channel.peer.to_string(),
+            None => channel.peer_name.clone(),
+        };
+
+        if !config.is_allowed(channel.peer) {
+            match self.gate.ask(&mut channel, &from, Wants::Send, emit) {
+                Answer::Yes => drop(config.allow(channel.peer, &from)),
+                // It stays on the server until someone is here to answer.
+                Answer::None if channel.is_letter() => return,
+                _ => return drop(channel.send(Kind::No, &[])),
+            }
+        }
+        if channel.send(Kind::Yes, &[]).is_err() {
+            return;
+        }
+        let Some((files, total)) = offer else { return };
+        emit(Event::Started { from, files, total });
+
+        let downloads = config.latest().downloads;
+        let mut inbox = match Inbox::create(&downloads) {
+            Ok(inbox) => inbox,
+            Err(e) => {
+                let reason = format!("Can't write to {}: {e}", downloads.display());
+                channel.abort(&reason);
                 return emit(Event::Failed { reason });
             }
-            _ => Err("Unexpected message".into()),
         };
-        if let Err(e) = step {
-            let reason = e.to_string();
-            channel.abort(&reason);
-            return emit(Event::Failed { reason });
-        }
-        match kind {
-            Kind::Data => {
-                emit(Event::Progress { done: inbox.bytes });
-                // On the local network data arrives as fast as it's sent.
-                let (at, bytes) = reported;
-                let due = at.elapsed() > REPORT_INTERVAL || inbox.bytes >= bytes + REPORT_BYTES;
-                if channel.is_over_internet() && due {
-                    reported = (Instant::now(), inbox.bytes);
-                    let _ = channel.send(Kind::Progress, &inbox.bytes.to_be_bytes());
+        let mut reported = (Instant::now(), 0);
+        loop {
+            let (kind, body) = match channel.receive() {
+                Ok(message) => message,
+                Err(e) => return emit(Event::Failed { reason: e.to_string() }),
+            };
+            let step = match kind {
+                Kind::File => inbox.open(body),
+                Kind::Data => inbox.write(body),
+                Kind::End => inbox.finish(),
+                Kind::Abort => {
+                    let reason = printable(&String::from_utf8_lossy(body));
+                    return emit(Event::Failed { reason });
                 }
+                _ => Err("Unexpected message".into()),
+            };
+            if let Err(e) = step {
+                let reason = e.to_string();
+                channel.abort(&reason);
+                return emit(Event::Failed { reason });
             }
-            Kind::End => {
-                let saved = std::mem::take(&mut inbox.saved);
-                let bytes = inbox.bytes;
-                drop(inbox);
-                // It's all saved. If the sender left early that's its problem.
-                let _ = channel.send(Kind::Saved, &[]);
-                return emit(Event::Finished { saved, bytes });
+            match kind {
+                Kind::Data => {
+                    emit(Event::Progress { done: inbox.bytes });
+                    // On the local network data arrives as fast as it's sent.
+                    let (at, bytes) = reported;
+                    let due = at.elapsed() > REPORT_INTERVAL || inbox.bytes >= bytes + REPORT_BYTES;
+                    if channel.is_far() && due {
+                        reported = (Instant::now(), inbox.bytes);
+                        let _ = channel.send(Kind::Progress, &inbox.bytes.to_be_bytes());
+                    }
+                }
+                Kind::End => {
+                    let saved = std::mem::take(&mut inbox.saved);
+                    let bytes = inbox.bytes;
+                    drop(inbox);
+                    // It's all saved. If the sender left early that's its problem.
+                    let _ = channel.send(Kind::Saved, &[]);
+                    return emit(Event::Finished { saved, bytes });
+                }
+                _ => {}
             }
-            _ => {}
         }
     }
 }

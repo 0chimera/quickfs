@@ -2268,11 +2268,12 @@ dependencies = [
 
 [[package]]
 name = "quickfs"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "dirs",
  "fltk",
  "gethostname",
+ "getrandom 0.4.4",
  "iroh",
  "mdns-sd",
  "sha2",

@@ -13,6 +13,8 @@ There is also a command line version that does the same.
   over the internet, with nothing to set up.
 - **No account, no cloud.** Files go straight to the other device and aren't stored
   anywhere in between.
+- **Your own server**, if you want one. Any of your devices can be it. It connects the
+  others and keeps files for the ones that are offline.
 - **Encrypted**, end to end. A new device has to ask before it can send you anything.
 - **Light.** Native programs of around 10 megabytes, with no browser inside.
 
@@ -46,9 +48,12 @@ top of its window. The rest is the same.
 
 To send in both directions, add each device on the other one.
 
+The icon with three dots shows a picture of your devices and how they're connected.
+Choose one there to send files to it.
+
 The gear at the top opens the settings, where you choose the folder received files go to
-(Downloads, unless you change it), take back the permission to send you files, and turn
-off the connection to devices on other networks.
+(Downloads, unless you change it), take back the permission to send you files, turn off
+the connection to devices on other networks, and set up [your own server](#your-own-server).
 
 Other devices on the network can see your device's name and ID, but can't send you
 anything without your yes.
@@ -67,6 +72,12 @@ quickfs disallow <device>        Take that back
 quickfs set <setting> <value>    Change name, folder (for received files), port
                                  or internet (on or off)
 quickfs id                       Show this device's ID
+
+quickfs set role server          Make this device the server (or client again)
+quickfs set server <address>     Use a server on this device (none to stop)
+quickfs cancel <device>          Take back files that are pending on the server
+quickfs register <device>        On the server: let a device use it
+quickfs unregister <device>      On the server: take that back
 ```
 
 The window and the command line share the same ID and saved devices.
@@ -93,6 +104,35 @@ To stay on your own network, turn off **Reach devices anywhere** in the settings
 
 If a device can already be reached some other way, such as a VPN or a forwarded port, you
 can add its address to the ID, like `7K3M-Q9XD-2VTA@100.64.0.7`.
+
+### Your own server
+
+Every device is either a client, which is the default, or a server. A server can do all a
+client can. It also connects your devices to each other, so QuickFS doesn't use iroh's
+servers anymore, and it keeps files for devices that are offline.
+
+1. On the device that is always on, open the settings and choose **Server**. It shows the
+   address to enter on the others. Without a window, run `quickfs set role server` and
+   keep `quickfs receive` running.
+2. On each other device, enter that address under **Own server** in the settings, or run
+   `quickfs set server <address>`.
+3. The server asks whether to let the device in. Without a window, run
+   `quickfs register <ID>` there.
+
+Devices on other networks have to reach the server on TCP port 47820. At home, forward
+that port to it in your router, and enter your public address or a domain name on the
+other devices. On a rented server, open the port in its firewall.
+
+Registered devices show up under **On your server**. When you send files to one that is
+offline, they go to the server and are marked **pending…** until the device is back and
+gets them. You're told when that happened. Until then the × next to them takes them back.
+
+The server can't read any of this. Files and their names are encrypted for the device
+they're for, also while they wait. What it does see is which devices are registered, when
+they're online, and who sends how much to whom. Being registered doesn't let a device send
+files to the others. Each of them still has to say yes.
+
+Devices on the same network still talk directly.
 
 ## Build it
 

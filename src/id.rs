@@ -28,6 +28,16 @@ impl DeviceId {
         Self(out)
     }
 
+    /// The 12 characters, without dashes.
+    pub fn as_bytes(&self) -> &[u8; LEN] {
+        &self.0
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        let id = Self(bytes.try_into().ok()?);
+        id.0.iter().all(|char| ALPHABET.contains(char)).then_some(id)
+    }
+
     /// A key anyone who knows the ID can work out, for one `purpose`.
     pub fn derive(&self, purpose: &str) -> [u8; 32] {
         Sha256::new().chain_update(purpose).chain_update(" ").chain_update(self.0).finalize().into()

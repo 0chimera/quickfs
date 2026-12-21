@@ -1,12 +1,14 @@
 //! The command line version of QuickFS.
 
-use quickfs::config::{Config, Device, parse_target};
-use quickfs::discovery::{Network, Peer};
+use quickfs::client;
+use quickfs::config::{Config, Device, Member, Pending, Role, parse_target};
+use quickfs::discovery::{Network, Peer, own_address};
 use quickfs::id::DeviceId;
-use quickfs::receive::{self, Event};
+use quickfs::receive::{self, Event, Wants};
 use quickfs::send::{self, Status};
+use quickfs::server::unregister;
 use quickfs::{Result, human_bytes, printable};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{IsTerminal, Write, stderr, stdin};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -28,6 +30,15 @@ QuickFS sends files of any size straight to another device.
   quickfs set <setting> <value>    Change name, folder (for received files), port
                                    or internet (on or off)
   quickfs id                       Show this device's ID
+
+A server of your own connects devices on different networks, and keeps files for
+the ones that are offline:
+
+  quickfs set role server          Make this device the server (or client again)
+  quickfs set server <address>     Use a server on this device (none to stop)
+  quickfs cancel <device>          Take back files that are pending on the server
+  quickfs register <device>        On the server: let a device use it
+  quickfs unregister <device>      On the server: take that back
 
 <device> is a name or an ID. Devices on this network go by either. To add one that
 is somewhere else, use its ID.
@@ -83,12 +94,33 @@ fn run(args: &[std::ffi::OsString]) -> Result<ExitCode> {
             config.disallow(*id)?;
             println!("{name} has to ask again before it can send files to this device");
         }
+        ["cancel", device] => cancel_pending(device)?,
+        ["register", device] => {
+            let config = Config::open()?;
+            let (id, name) = identify(&config, device)?;
+            config.save_member(Member { id, key: None, name: name.clone() })?;
+            println!("{name} can now use this device as its server");
+        }
+        ["unregister", device] => {
+            let config = Config::open()?;
+            let id = device.parse::<DeviceId>().ok();
+            let members = config.members()?;
+            let found = members
+                .iter()
+                .find(|m| Some(m.id) == id || m.name.to_lowercase() == device.to_lowercase());
+            let member = found.ok_or_else(|| format!("\"{device}\" isn't registered"))?;
+            unregister(&config, member.id)?;
+            println!("{} can't use this device as its server anymore", member.name);
+        }
         ["set", key, value] => {
             // Relative folders would depend on where QuickFS is started.
             let absolute = std::path::absolute(value).unwrap_or_default();
             let value = if *key == "folder" { &absolute.to_string_lossy() } else { *value };
             Config::open()?.set(key, value)?;
             println!("Set {key} to {value}");
+            if matches!(*key, "role" | "server") {
+                show_server()?;
+            }
         }
         _ => {
             eprintln!("{HELP}");
@@ -98,9 +130,66 @@ fn run(args: &[std::ffi::OsString]) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
+/// Says what the settings about servers mean, and registers with a new one.
+fn show_server() -> Result<()> {
+    let config = Config::open()?;
+    if config.role == Role::Server {
+        println!("Keep \"quickfs receive\" or the window running here. On the other devices, run:");
+        let (address, public) = own_address(&config);
+        println!("  quickfs set server {}@{address}", config.id);
+        let port = config.port;
+        if public {
+            println!("If there is a firewall, let TCP port {port} through");
+        } else {
+            println!(
+                "From other networks, use this network's public address or a domain name instead,\n\
+                 and forward TCP port {port} to this device"
+            );
+        }
+        return Ok(());
+    }
+    if config.server.is_none() {
+        return Ok(());
+    }
+    if !config.internet {
+        println!("It isn't used while internet is off");
+        return Ok(());
+    }
+    let network = Network::join(&config);
+    let waiting = || println!("Waiting for a yes on the server");
+    match network.server.look(true, &AtomicBool::new(false), waiting) {
+        Ok(Some((name, _))) => println!("Connected to {name}"),
+        Ok(None) => println!(
+            "The server said no. To let this device in, run there: quickfs register {}",
+            config.id
+        ),
+        Err(e) => println!("It doesn't work yet: {e}"),
+    }
+    Ok(())
+}
+
+/// Takes back everything that waits on the server for a device.
+fn cancel_pending(device: &str) -> Result<()> {
+    let config = Config::open()?;
+    let id = match config.find_device(device) {
+        Ok(device) => device.id,
+        Err(e) => device.parse().map_err(|_| e)?,
+    };
+    let network = Network::join(&config);
+    let pending: Vec<_> = config.pending()?.into_iter().filter(|p| p.to == id).collect();
+    if pending.is_empty() {
+        return Err(format!("Nothing is pending for {device}").into());
+    }
+    for Pending { letter, what, .. } in pending {
+        network.server.forget(letter)?;
+        println!("Took back {what}");
+    }
+    Ok(())
+}
+
 fn add(target: &str, name: &str) -> Result<()> {
     let config = Config::open()?;
-    let network = Network::join(config.internet);
+    let network = Network::join(&config);
     let (id, address, found) = match parse_target(target) {
         Ok((id, address)) => (id, address, None),
         Err(_) => {
@@ -169,39 +258,85 @@ fn identify(config: &Config, device: &str) -> Result<(DeviceId, String)> {
     if let Ok(id) = device.parse::<DeviceId>() {
         return Ok((id, id.to_string()));
     }
-    let peer = nearby(&Network::join(config.internet), config, device)?;
+    let peer = nearby(&Network::join(config), config, device)?;
     Ok((peer.id, peer.name))
 }
 
 fn list() -> Result<()> {
     let config = Config::open()?;
-    let network = Network::join(config.internet);
-    std::thread::sleep(Duration::from_millis(1500));
+    let network = Network::join(&config);
+    let started = Instant::now();
+    let server = network.server.is_on().then(|| {
+        let looked = network.server.look(false, &AtomicBool::new(false), || {});
+        looked.map_err(|e| e.to_string())
+    });
+    let view = match &server {
+        Some(Ok(Some((_, view)))) => view.clone(),
+        _ => Default::default(),
+    };
+    // This tells the server that it can forget about them, which takes a moment.
+    let settled = network.server.settled(&view);
+    std::thread::sleep(Duration::from_millis(1500).saturating_sub(started.elapsed()));
     let saved = config.devices()?;
     let away = saved.iter().map(|d| d.id).filter(|id| network.addresses(*id).is_empty());
     let reachable = network.internet.reachable(away);
     let mut peers = network.peers();
     peers.retain(|peer| peer.id != config.id && !saved.iter().any(|d| d.id == peer.id));
-    let allowed = config.allowed()?;
+    let name = |id: DeviceId| {
+        let saved = saved.iter().find(|d| d.id == id).map(|d| d.name.clone());
+        saved.unwrap_or_else(|| id.to_string())
+    };
+    let pending = config.pending()?;
+    let pending = pending
+        .into_iter()
+        .map(|p| (p.what, name(p.to), format!("pending...  {}", human_bytes(p.bytes))));
+    let settled = settled.into_iter().map(|(p, delivered)| {
+        (p.what, name(p.to), if delivered { "delivered".into() } else { "refused".into() })
+    });
+    let waiting: Vec<_> = pending.chain(settled).collect();
 
-    let saved = saved.into_iter().map(|device| {
+    let rows = saved.iter().map(|device| {
         let state = match (&device.address, network.addresses(device.id).is_empty()) {
             (_, false) => "online".to_string(),
             _ if reachable.contains(&device.id) => "online, over the internet".to_string(),
+            _ if view.members.iter().any(|m| m.id == device.id && m.online) => {
+                "online, through the server".to_string()
+            }
             (Some(address), true) => format!("at {address}"),
             (None, true) => "offline".to_string(),
         };
-        (device.name, device.id, state)
+        (device.name.clone(), device.id, state)
     });
-    print_section("Saved", saved.collect());
+    print_section("Saved", rows.collect());
     let peers = peers.into_iter().map(|peer| (peer.name, peer.id, String::new()));
     print_section("Also on this network", peers.collect());
-    let allowed = allowed.into_iter().map(|(id, name)| (name, id, String::new()));
+    let allowed = config.allowed()?.into_iter();
+    let allowed = allowed.map(|(id, name)| (name, id, String::new()));
     print_section("Allowed to send files here", allowed.collect());
+
+    match server {
+        None => {}
+        Some(Err(e)) => println!("Server:\n  {e}"),
+        Some(Ok(None)) => println!(
+            "Server:\n  It doesn't know this device yet. Run there: quickfs register {}",
+            config.id
+        ),
+        Some(Ok(Some((server, _)))) => {
+            let others = view.members.iter().filter(|m| m.id != config.id);
+            let rows = others.map(|m| {
+                let state = if m.online { "online" } else { "offline" };
+                (m.name.clone(), m.id, state.to_string())
+            });
+            print_section(&format!("Devices on the server {server}"), rows.collect());
+        }
+    }
+    if !waiting.is_empty() {
+        print_section("Left on the server", waiting);
+    }
     Ok(())
 }
 
-fn print_section(title: &str, rows: Vec<(String, DeviceId, String)>) {
+fn print_section(title: &str, rows: Vec<(String, impl std::fmt::Display, String)>) {
     println!("{title}:");
     let width = rows.iter().map(|(name, ..)| name.chars().count()).max().unwrap_or(0);
     for (name, id, state) in &rows {
@@ -215,12 +350,15 @@ fn print_section(title: &str, rows: Vec<(String, DeviceId, String)>) {
 fn send_files(device: &str, paths: &[PathBuf]) -> Result<ExitCode> {
     let config = Config::open()?;
     let device = config.find_device(device)?;
-    let network = Network::join(config.internet);
+    let network = Network::join(&config);
     let mut line = StatusLine::new();
     let cancel = AtomicBool::new(false);
     let mut started = None;
     let result = send::send(&config, &network, &device, paths, &cancel, |status| match status {
         Status::Waiting => line.say(&format!("Waiting for a yes on {}", device.name)),
+        Status::Posting => {
+            line.say(&format!("{} is offline. Asking the server to keep the files", device.name))
+        }
         Status::Sending { done, total, file } => {
             started.get_or_insert_with(Instant::now);
             line.progress(done, total, file);
@@ -232,6 +370,17 @@ fn send_files(device: &str, paths: &[PathBuf]) -> Result<ExitCode> {
     for path in &sent.skipped {
         eprintln!("Skipped {}", printable(&path.display().to_string()));
     }
+    let done = if sent.skipped.is_empty() { ExitCode::SUCCESS } else { ExitCode::FAILURE };
+    if sent.pending {
+        println!(
+            "{} is offline. {} ({}) {} pending on the server until that changes",
+            device.name,
+            files(sent.files),
+            human_bytes(sent.bytes),
+            if sent.files == 1 { "is" } else { "are" },
+        );
+        return Ok(done);
+    }
     let seconds = started.map_or(0.0, |t| t.elapsed().as_secs_f64()).max(0.001);
     println!(
         "Sent {} ({}) to {} at {}/s",
@@ -240,7 +389,7 @@ fn send_files(device: &str, paths: &[PathBuf]) -> Result<ExitCode> {
         device.name,
         human_bytes((sent.bytes as f64 / seconds) as u64)
     );
-    Ok(if sent.skipped.is_empty() { ExitCode::SUCCESS } else { ExitCode::FAILURE })
+    Ok(done)
 }
 
 fn receive_files(config: Config) -> Result<()> {
@@ -248,8 +397,8 @@ fn receive_files(config: Config) -> Result<()> {
     std::fs::create_dir_all(&config.downloads)
         .map_err(|e| format!("Can't use {}: {e}", config.downloads.display()))?;
     let (id, name, folder) = (config.id, config.name.clone(), config.downloads.clone());
-    let network = Network::join(config.internet);
-    let console = Arc::new(Console::new());
+    let network = Network::join(&config);
+    let console = Arc::new(Console::new(config.clone()));
     let handler = {
         let console = console.clone();
         move |transfer, event| console.handle(transfer, event)
@@ -257,10 +406,36 @@ fn receive_files(config: Config) -> Result<()> {
     receive::start(config.clone(), &network, Arc::new(handler))?;
     println!("Ready to receive into {}", folder.display());
     println!("Other devices see this one as {name}, ID {id}");
-    std::thread::spawn(move || console.answer_questions());
+    if config.role == Role::Server {
+        println!(
+            "It's a server. Others can use it with the address {id}@{}",
+            own_address(&config).0
+        );
+    }
+    std::thread::spawn({
+        let console = console.clone();
+        move || console.answer_questions()
+    });
+    let mut shown = client::Status::Off;
     loop {
-        std::thread::sleep(Duration::from_secs(2));
-        network.internet.switch(config.latest().internet);
+        network.follow(&config.latest());
+        let status = network.server.status();
+        if status != shown && config.latest().role == Role::Client {
+            let text = match &status {
+                client::Status::Connected(name) => Some(format!("Connected to the server {name}")),
+                client::Status::Waiting => Some("Waiting for a yes on the server".into()),
+                client::Status::Refused => {
+                    Some(format!("The server said no. Run there: quickfs register {id}"))
+                }
+                client::Status::Failed(e) => Some(format!("Not connected to the server: {e}")),
+                client::Status::Off | client::Status::Connecting => None,
+            };
+            if let Some(text) = text {
+                console.say(&text);
+                shown = status;
+            }
+        }
+        std::thread::sleep(Duration::from_secs(1));
     }
 }
 
@@ -268,6 +443,7 @@ struct Question {
     transfer: u64,
     name: String,
     id: DeviceId,
+    wants: Wants,
     answer: mpsc::Sender<bool>,
 }
 
@@ -279,37 +455,57 @@ struct ConsoleState {
     questions: VecDeque<Question>,
     /// False if there is nobody to answer questions.
     interactive: bool,
+    /// Who was turned away because of that.
+    turned_away: HashSet<DeviceId>,
 }
 
 /// What `quickfs receive` shows and asks.
 struct Console {
+    config: Config,
     state: Mutex<ConsoleState>,
     asked: Condvar,
 }
 
 impl Console {
-    fn new() -> Self {
+    fn new(config: Config) -> Self {
         let state = ConsoleState {
             line: StatusLine::new(),
             transfers: HashMap::new(),
             questions: VecDeque::new(),
             interactive: stdin().is_terminal(),
+            turned_away: HashSet::new(),
         };
-        Self { state: Mutex::new(state), asked: Condvar::new() }
+        Self { config, state: Mutex::new(state), asked: Condvar::new() }
+    }
+
+    fn say(&self, what: &str) {
+        let mut state = self.state.lock().unwrap();
+        state.line.clear();
+        println!("{what}");
+        state.ask();
     }
 
     fn handle(&self, transfer: u64, event: Event) {
         let mut state = self.state.lock().unwrap();
         let state = &mut *state;
         match event {
-            Event::Asked { id, name, answer } => {
+            Event::Asked { id, name, wants, answer } => {
                 state.line.clear();
                 if !state.interactive {
-                    println!("Refused {name}. To let it in, run: quickfs allow {id}");
-                    let _ = answer.send(false);
+                    if state.turned_away.insert(id) {
+                        let command = match wants {
+                            Wants::Send => "allow",
+                            Wants::Server => "register",
+                        };
+                        println!("Refused {name}. To let it in, run: quickfs {command} {id}");
+                    }
+                    // Files that wait on the server stay there without an answer.
+                    if wants == Wants::Server {
+                        let _ = answer.send(false);
+                    }
                     return;
                 }
-                state.questions.push_back(Question { transfer, name, id, answer });
+                state.questions.push_back(Question { transfer, name, id, wants, answer });
                 if state.questions.len() == 1 {
                     state.ask();
                 }
@@ -346,6 +542,16 @@ impl Console {
                 let (from, _) = state.transfers.remove(&transfer).unwrap_or_default();
                 eprintln!("Transfer from {from} stopped: {reason}");
             }
+            Event::Settled { pending, delivered } => {
+                state.line.clear();
+                let name = match self.config.find_device(&pending.to.to_string()) {
+                    Ok(device) => device.name,
+                    Err(_) => pending.to.to_string(),
+                };
+                let did = if delivered { "received" } else { "refused" };
+                println!("{name} {did} {}", pending.what);
+                state.ask();
+            }
         }
     }
 
@@ -378,8 +584,12 @@ impl Console {
 
 impl ConsoleState {
     fn ask(&self) {
-        if let Some(Question { name, id, .. }) = self.questions.front() {
-            print!("Allow {name} ({id}) to send files to this device? [y/N] ");
+        if let Some(Question { name, id, wants, .. }) = self.questions.front() {
+            let what = match wants {
+                Wants::Send => "send files to this device",
+                Wants::Server => "use this device as its server",
+            };
+            print!("Allow {name} ({id}) to {what}? [y/N] ");
             let _ = std::io::stdout().flush();
         }
     }

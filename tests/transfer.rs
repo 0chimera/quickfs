@@ -9,7 +9,7 @@ use iroh::{Endpoint, EndpointId};
 use quickfs::config::{Config, Device};
 use quickfs::discovery::Network;
 use quickfs::internet::Internet;
-use quickfs::receive::{self, Event};
+use quickfs::receive::{self, Event, Wants};
 use quickfs::send::{self, Sent, Status};
 use quickfs::wire::{Channel, Kind};
 use std::fs;
@@ -66,14 +66,14 @@ impl Directory {
 impl Pair {
     /// Both devices are on the same network.
     fn new(name: &str) -> Self {
-        Self::on(name, Network::join(false), Network::join(false))
+        Self::on(name, "off", Network::join)
     }
 
     /// Both devices only know each other's ID.
     fn apart(name: &str) -> Self {
         let directory = Directory::default();
-        let network = || Network::only(directory.internet());
-        let mut pair = Self::on(&format!("{name}-apart"), network(), network());
+        let network = |config: &Config| Network::only(directory.internet(), config);
+        let mut pair = Self::on(&format!("{name}-apart"), "on", network);
         pair.device.address = None;
         pair.sender.save_device(pair.device.clone()).unwrap();
         while pair.network.internet.reachable([pair.device.id]).is_empty() {
@@ -86,13 +86,15 @@ impl Pair {
         [Self::new(name), Self::apart(name)]
     }
 
-    fn on(name: &str, network: Network, receiving: Network) -> Self {
+    fn on(name: &str, internet: &str, join: impl Fn(&Config) -> Network) -> Self {
         let root = std::env::temp_dir().join(format!("quickfs-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let mut sender = Config::open_in(root.join("sender")).unwrap();
         sender.set("name", "Sender").unwrap();
+        sender.set("internet", internet).unwrap();
         let mut receiver = Config::open_in(root.join("receiver")).unwrap();
         receiver.set("name", "Receiver").unwrap();
+        receiver.set("internet", internet).unwrap();
         receiver.set("folder", root.join("downloads").to_str().unwrap()).unwrap();
         receiver.allow(sender.id, "Sender").unwrap();
         receiver.port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
@@ -103,6 +105,7 @@ impl Pair {
             name: receiver.id.to_string(),
         };
         sender.save_device(device.clone()).unwrap();
+        let (network, receiving) = (join(&sender), join(&receiver));
         let (tx, events) = channel();
         let tx = std::sync::Mutex::new(tx);
         let handler = move |_, event| {
@@ -280,7 +283,9 @@ fn asked<T: Send>(pair: &Pair, reply: bool, act: impl FnOnce() -> T + Send) -> T
     std::thread::scope(|scope| {
         let running = scope.spawn(act);
         let event = pair.events.recv_timeout(Duration::from_secs(20)).unwrap();
-        let Event::Asked { id, name, answer } = event else { panic!("{event:?}") };
+        let Event::Asked { id, name, answer, wants: Wants::Send } = event else {
+            panic!("{event:?}")
+        };
         assert_eq!((id, name.as_str()), (pair.sender.id, "Sender"));
         assert!(pair.downloads().is_empty());
         answer.send(reply).unwrap();

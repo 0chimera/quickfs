@@ -3,8 +3,9 @@
 //! user's config folder.
 
 use crate::id::DeviceId;
+use crate::letters::LetterId;
 use crate::{DEFAULT_PORT, Result, printable, wire};
-use std::fs;
+use std::fs::{self, File};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
@@ -20,6 +21,48 @@ pub struct Config {
     pub downloads: PathBuf,
     /// Whether devices on other networks can be reached, and reach this one.
     pub internet: bool,
+    pub role: Role,
+    /// Connects this device to others instead of the public servers.
+    pub server: Option<ServerAddress>,
+    /// Where a server keeps files for devices that are offline.
+    pub letters: PathBuf,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Role {
+    Client,
+    /// Connects the devices registered with it, and keeps files for them.
+    Server,
+}
+
+/// Where a server is. The ID is missing until it was reached once.
+#[derive(Clone, PartialEq, Debug)]
+pub struct ServerAddress {
+    pub id: Option<DeviceId>,
+    /// `host` or `host:port`.
+    pub address: String,
+}
+
+/// A device that may use this one as its server.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Member {
+    pub id: DeviceId,
+    /// Others need it to leave files for this device. Missing until the device
+    /// connected once.
+    pub key: Option<[u8; 32]>,
+    pub name: String,
+}
+
+/// Files this device left on its server for another one.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Pending {
+    pub letter: LetterId,
+    pub to: DeviceId,
+    /// Unix time in seconds.
+    pub since: u64,
+    pub bytes: u64,
+    /// The server doesn't know what's in there, so remember it here.
+    pub what: String,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -33,11 +76,17 @@ pub struct Device {
 impl Config {
     /// Opens the user's config folder, creating this device's ID on first run.
     pub fn open() -> Result<Self> {
-        let folder = match std::env::var_os("QUICKFS_CONFIG") {
-            Some(folder) => PathBuf::from(folder),
-            None => dirs::config_dir().ok_or("Can't find your config folder")?.join("quickfs"),
-        };
-        Self::open_in(folder)
+        if let Some(folder) = std::env::var_os("QUICKFS_CONFIG") {
+            return Self::open_in(PathBuf::from(folder));
+        }
+        let folder = dirs::config_dir().ok_or("Can't find your config folder")?.join("quickfs");
+        let mut config = Self::open_in(folder)?;
+        // Windows may copy the config folder to other computers, which is no
+        // place for big files.
+        if let Some(local) = dirs::data_local_dir() {
+            config.letters = local.join("quickfs").join("letters");
+        }
+        Ok(config)
     }
 
     pub fn open_in(folder: PathBuf) -> Result<Self> {
@@ -52,6 +101,9 @@ impl Config {
                 .or_else(|| dirs::home_dir().map(|home| home.join("Downloads")))
                 .unwrap_or_else(|| PathBuf::from(".")),
             internet: true,
+            role: Role::Client,
+            server: None,
+            letters: folder.join("letters"),
             folder,
         };
         config.load_settings()?;
@@ -94,17 +146,32 @@ impl Config {
                     _ => return Err("internet can be on or off".into()),
                 }
             }
+            "role" => {
+                self.role = match value {
+                    "client" => Role::Client,
+                    "server" => Role::Server,
+                    _ => return Err("role can be client or server".into()),
+                }
+            }
+            "server" => {
+                self.server = match value {
+                    "" | "none" => None,
+                    _ => Some(value.parse()?),
+                }
+            }
             _ => return Err(format!("Unknown setting: {key}={value}").into()),
         }
         Ok(())
     }
 
-    /// Changes and saves a setting: `name`, `port`, `folder` or `internet`.
+    /// Changes and saves a setting: `name`, `port`, `folder`, `internet`,
+    /// `role` or `server`.
     pub fn set(&mut self, key: &str, value: &str) -> Result<()> {
         if value.contains('\n') {
             return Err("Settings can't contain line breaks".into());
         }
         self.apply(key, value)?;
+        let _lock = self.lock();
         let prefix = format!("{key}=");
         let settings = self.read("settings")?;
         let mut lines: Vec<_> = settings.lines().filter(|l| !l.starts_with(&prefix)).collect();
@@ -130,6 +197,7 @@ impl Config {
 
     /// Saves a device, replacing the entry with the same ID if there is one.
     pub fn save_device(&self, device: Device) -> Result<()> {
+        let _lock = self.lock();
         if device.id == self.id {
             return Err("That is this device's own ID".into());
         }
@@ -142,6 +210,7 @@ impl Config {
     }
 
     pub fn remove_device(&self, id: DeviceId) -> Result<()> {
+        let _lock = self.lock();
         let mut devices = self.devices()?;
         devices.retain(|d| d.id != id);
         self.write_devices(&devices)
@@ -184,6 +253,7 @@ impl Config {
     }
 
     pub fn allow(&self, id: DeviceId, name: &str) -> Result<()> {
+        let _lock = self.lock();
         let mut allowed = self.allowed()?;
         allowed.retain(|(other, _)| *other != id);
         allowed.push((id, name.to_string()));
@@ -191,9 +261,99 @@ impl Config {
     }
 
     pub fn disallow(&self, id: DeviceId) -> Result<()> {
+        let _lock = self.lock();
         let mut allowed = self.allowed()?;
         allowed.retain(|(other, _)| *other != id);
         self.write_allowed(&allowed)
+    }
+
+    /// Devices registered with this server.
+    pub fn members(&self) -> Result<Vec<Member>> {
+        Ok(self
+            .read("members")?
+            .lines()
+            .filter_map(|line| {
+                let mut fields = line.splitn(3, '\t');
+                Some(Member {
+                    id: fields.next()?.parse().ok()?,
+                    key: read_hex(fields.next()?),
+                    name: fields.next()?.to_string(),
+                })
+            })
+            .collect())
+    }
+
+    /// Registers a device, or updates what is known about it.
+    pub fn save_member(&self, member: Member) -> Result<()> {
+        let _lock = self.lock();
+        let mut members = self.members()?;
+        match members.iter_mut().find(|m| m.id == member.id) {
+            Some(existing) if *existing == member => return Ok(()),
+            Some(existing) => *existing = member,
+            None => members.push(member),
+        }
+        self.write_members(&members)
+    }
+
+    pub fn remove_member(&self, id: DeviceId) -> Result<()> {
+        let _lock = self.lock();
+        let mut members = self.members()?;
+        members.retain(|m| m.id != id);
+        self.write_members(&members)
+    }
+
+    fn write_members(&self, members: &[Member]) -> Result<()> {
+        let text: String = members
+            .iter()
+            .map(|m| {
+                let key = m.key.map_or("-".into(), |key| hex(&key));
+                format!("{}\t{key}\t{}\n", m.id, printable(&m.name))
+            })
+            .collect();
+        self.write("members", &text)
+    }
+
+    /// What this device left on its server, oldest first.
+    pub fn pending(&self) -> Result<Vec<Pending>> {
+        Ok(self
+            .read("pending")?
+            .lines()
+            .filter_map(|line| {
+                let mut fields = line.splitn(5, '\t');
+                Some(Pending {
+                    letter: fields.next()?.parse().ok()?,
+                    to: fields.next()?.parse().ok()?,
+                    since: fields.next()?.parse().ok()?,
+                    bytes: fields.next()?.parse().ok()?,
+                    what: fields.next()?.to_string(),
+                })
+            })
+            .collect())
+    }
+
+    pub fn add_pending(&self, pending: Pending) -> Result<()> {
+        let _lock = self.lock();
+        let mut all = self.pending()?;
+        all.push(pending);
+        self.write_pending(&all)
+    }
+
+    pub fn remove_pending(&self, letter: LetterId) -> Result<()> {
+        let _lock = self.lock();
+        let mut all = self.pending()?;
+        all.retain(|p| p.letter != letter);
+        self.write_pending(&all)
+    }
+
+    fn write_pending(&self, all: &[Pending]) -> Result<()> {
+        let text: String = all
+            .iter()
+            .map(|p| {
+                let what = printable(&p.what);
+                format!("{}\t{}\t{}\t{}\t{what}\n", p.letter, p.to, p.since, p.bytes)
+            })
+            .collect();
+        self.write("pending", &text)
     }
 
     fn write_allowed(&self, allowed: &[(DeviceId, String)]) -> Result<()> {
@@ -220,6 +380,14 @@ impl Config {
         }
     }
 
+    /// Keeps other threads and programs from changing anything until it's dropped.
+    fn lock(&self) -> Option<File> {
+        let file = File::create(self.folder.join("lock")).ok()?;
+        // Some network drives can't do this. Then it has to go without.
+        file.lock().ok()?;
+        Some(file)
+    }
+
     /// Replaces the file in one step, so a crash never leaves half of it.
     fn write(&self, file: &str, text: &str) -> Result<()> {
         let temporary = self.folder.join(format!("{file}.{}", std::process::id()));
@@ -239,6 +407,47 @@ pub fn parse_target(text: &str) -> Result<(DeviceId, Option<String>)> {
         return Err("The address after @ should look like 192.168.1.20 or host:port".into());
     }
     Ok((id.parse()?, address.map(str::to_string)))
+}
+
+impl std::str::FromStr for ServerAddress {
+    type Err = crate::Error;
+
+    fn from_str(text: &str) -> Result<Self> {
+        let example = "The server's address should look like 203.0.113.7 or home.example.org";
+        let (id, address) = match text.trim().split_once('@') {
+            Some((id, address)) => (Some(id.parse()?), address.trim()),
+            None => (None, text.trim()),
+        };
+        let looks_like_id = address.parse::<DeviceId>().is_ok_and(|id| id.to_string() == address);
+        if address.is_empty() || address.contains(char::is_whitespace) || looks_like_id {
+            return Err(example.into());
+        }
+        Ok(Self { id, address: address.to_string() })
+    }
+}
+
+impl std::fmt::Display for ServerAddress {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self.id {
+            Some(id) => write!(f, "{id}@{}", self.address),
+            None => write!(f, "{}", self.address),
+        }
+    }
+}
+
+pub fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+pub fn read_hex<const N: usize>(text: &str) -> Option<[u8; N]> {
+    let mut out = [0; N];
+    if text.len() != 2 * N || !text.is_ascii() {
+        return None;
+    }
+    for (i, byte) in out.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&text[2 * i..2 * i + 2], 16).ok()?;
+    }
+    Some(out)
 }
 
 fn default_name() -> String {
@@ -330,6 +539,36 @@ mod tests {
         again.remove_device(device.id).unwrap();
         assert!(again.find_device("laptop").is_err());
         fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn changes_at_the_same_time_all_count() {
+        let folder = std::env::temp_dir().join(format!("quickfs-lock-{}", std::process::id()));
+        let config = Config::open_in(folder.clone()).unwrap();
+        std::thread::scope(|scope| {
+            for thread in 0..8 {
+                let config = &config;
+                scope.spawn(move || {
+                    for n in 0..10 {
+                        config.allow(DeviceId::from_public_key(&[thread, n]), "Someone").unwrap();
+                    }
+                });
+            }
+        });
+        assert_eq!(config.allowed().unwrap().len(), 80);
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn servers_are_understood() {
+        let read = |text: &str| text.parse::<ServerAddress>().map(|server| server.to_string());
+        let id = DeviceId::from_public_key(&[1]);
+        for good in ["203.0.113.7", "home.example.org:1234", &format!("{id}@nas")] {
+            assert_eq!(read(good).unwrap(), good);
+        }
+        for bad in ["@nas", "nonsense@nas", "two words", &format!("{id}@")] {
+            assert!(read(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

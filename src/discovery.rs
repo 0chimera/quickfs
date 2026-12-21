@@ -1,12 +1,15 @@
 //! Finding devices: on the local network with mDNS (Bonjour), and anywhere else
-//! through [`Internet`].
+//! through a server or [`Internet`].
 
+use crate::client::Client;
+use crate::config::{Config, Role};
 use crate::id::DeviceId;
 use crate::internet::Internet;
-use crate::{Result, printable};
+use crate::wire::Link;
+use crate::{DEFAULT_PORT, Result, printable};
 use mdns_sd::{IfKind, ResolvedService, ServiceDaemon, ServiceEvent, ServiceInfo};
 use std::collections::HashMap;
-use std::net::{SocketAddr, SocketAddrV4};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -33,19 +36,61 @@ pub struct Network {
     peers: Peers,
     joined: Instant,
     pub internet: Internet,
+    pub server: Client,
+}
+
+/// A way to devices that aren't on this network.
+pub(crate) enum Far {
+    Internet(Internet),
+    Server(Client),
+}
+
+impl Far {
+    pub fn connect(self, id: DeviceId) -> Result<Link> {
+        match self {
+            Self::Internet(internet) => Ok(internet.connect(id)?.into()),
+            Self::Server(server) => server.call(id),
+        }
+    }
 }
 
 impl Network {
     /// Starts looking for devices in the background, and keeps doing so.
-    pub fn join(internet: bool) -> Self {
+    pub fn join(config: &Config) -> Self {
         let peers = Peers::default();
         let daemon = Self::browse(peers.clone()).ok();
-        Self { daemon, peers, joined: Instant::now(), internet: Internet::new(internet) }
+        let internet = Internet::new(Self::uses_internet(config));
+        let server = Client::new(config.clone());
+        Self { daemon, peers, joined: Instant::now(), internet, server }
     }
 
     /// Ignores the local network.
-    pub fn only(internet: Internet) -> Self {
-        Self { daemon: None, peers: Peers::default(), joined: Instant::now(), internet }
+    pub fn only(internet: Internet, config: &Config) -> Self {
+        internet.switch(Self::uses_internet(config));
+        let server = Client::new(config.clone());
+        Self { daemon: None, peers: Peers::default(), joined: Instant::now(), internet, server }
+    }
+
+    /// The public servers are only for devices that have no other.
+    fn uses_internet(config: &Config) -> bool {
+        config.internet && config.role == Role::Client && config.server.is_none()
+    }
+
+    /// Follows changed settings.
+    pub fn follow(&self, config: &Config) {
+        self.internet.switch(Self::uses_internet(config));
+        self.server.follow(config);
+    }
+
+    /// How to get to devices that aren't on this network, if that's possible.
+    pub(crate) fn far(&self) -> Option<Far> {
+        if self.server.is_on() {
+            Some(Far::Server(self.server.clone()))
+        } else if self.internet.is_on() {
+            Some(Far::Internet(self.internet.clone()))
+        } else {
+            None
+        }
     }
 
     fn browse(peers: Peers) -> Result<ServiceDaemon> {
@@ -114,6 +159,7 @@ impl Network {
             let _ = done.recv_timeout(Duration::from_secs(1));
         }
         self.internet.leave();
+        self.server.leave();
     }
 }
 
@@ -138,4 +184,26 @@ fn read_peer(service: &ResolvedService) -> Option<Peer> {
 
 fn id_of(service: &str) -> Option<DeviceId> {
     service.split('.').next()?.parse().ok()
+}
+
+/// Where other devices find this one, and whether that works from anywhere. It
+/// only does on this device's network if that shares one public address.
+pub fn own_address(config: &Config) -> (String, bool) {
+    // This doesn't send anything. It only finds out which of this device's
+    // addresses leads out of here.
+    let probe = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).and_then(|probe| {
+        probe.connect((Ipv4Addr::new(192, 0, 2, 1), 9))?;
+        probe.local_addr()
+    });
+    let ip = match probe {
+        Ok(SocketAddr::V4(address)) => *address.ip(),
+        _ => Ipv4Addr::LOCALHOST,
+    };
+    // Providers use 100.64.0.0/10 for customers that share an address.
+    let shared = ip.octets()[0] == 100 && ip.octets()[1] & 0xc0 == 64;
+    let public = !(ip.is_private() || ip.is_loopback() || ip.is_link_local() || shared);
+    match config.port {
+        DEFAULT_PORT => (ip.to_string(), public),
+        port => (format!("{ip}:{port}"), public),
+    }
 }

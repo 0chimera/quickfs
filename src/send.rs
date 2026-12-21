@@ -1,10 +1,11 @@
 //! Sending files and folders to a saved device.
 
-use crate::config::{Config, Device};
+use crate::config::{Config, Device, Pending};
 use crate::discovery::Network;
 use crate::internet::WINDOW;
 use crate::wire::{Channel, Kind, Link, MAX_DATA};
 use crate::{DEFAULT_PORT, Result};
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read};
@@ -12,7 +13,7 @@ use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(6);
 
@@ -28,6 +29,8 @@ pub const FOLDER: u8 = 2;
 pub enum Status<'a> {
     /// Someone at the other device is being asked whether to allow this.
     Waiting,
+    /// The device is offline, so the files go to the server.
+    Posting,
     /// `file` is relative to what was dropped.
     Sending { done: u64, total: u64, file: &'a str },
 }
@@ -38,6 +41,8 @@ pub struct Sent {
     pub bytes: u64,
     /// Things that couldn't be read, or aren't files.
     pub skipped: Vec<PathBuf>,
+    /// They wait on the server until the device is online.
+    pub pending: bool,
 }
 
 struct Item {
@@ -62,11 +67,28 @@ pub fn send(
     let total = items.iter().map(|item| item.size).sum();
     let count = items.iter().filter(|item| !item.is_folder).count() as u64;
 
-    let mut channel = connect(config, network, device, cancel)?;
+    let (letter, mut channel) = match connect(config, network, device, cancel) {
+        Ok(channel) => (None, channel),
+        Err(error) if !network.server.is_on() || cancel.load(Ordering::Relaxed) => {
+            return Err(error);
+        }
+        Err(_) => {
+            status(Status::Posting);
+            let posting = network.server.post(device.id);
+            let (id, channel) =
+                posting.map_err(|e| format!("{} isn't reachable. {e}", device.name))?;
+            (Some(id), channel)
+        }
+    };
     let mut offer = count.to_be_bytes().to_vec();
     offer.extend_from_slice(&u64::to_be_bytes(total));
     channel.send(Kind::Offer, &offer)?;
-    match channel.answer(cancel, || status(Status::Waiting))? {
+    // Whoever gets a letter is asked when it arrives.
+    let answer = match letter {
+        Some(_) => Some(true),
+        None => channel.answer(cancel, || status(Status::Waiting))?,
+    };
+    match answer {
         Some(true) => {}
         Some(false) => {
             return Err(format!("{} didn't allow files from this device", channel.peer_name).into());
@@ -92,7 +114,16 @@ pub fn send(
         checked: Instant::now(),
     };
     match transfer.run(&items, &mut sent) {
-        Ok(()) => Ok(sent),
+        Ok(()) => {
+            if let Some(letter) = letter {
+                sent.pending = true;
+                let since = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+                let what = summary(paths);
+                let bytes = sent.bytes;
+                config.add_pending(Pending { letter, to: device.id, since, bytes, what })?;
+            }
+            Ok(sent)
+        }
         Err(Stop::Local(reason)) => {
             transfer.channel.cancel(&reason);
             Err(reason.into())
@@ -112,6 +143,19 @@ pub fn send(
     }
 }
 
+/// `clip.mov`, or `clip.mov and 2 more`.
+fn summary(paths: &[PathBuf]) -> String {
+    let name = |path: &PathBuf| match path.file_name() {
+        Some(name) => name.to_string_lossy().into_owned(),
+        None => path.display().to_string(),
+    };
+    match paths {
+        [] => String::new(),
+        [one] => name(one),
+        [first, rest @ ..] => format!("{} and {} more", name(first), rest.len()),
+    }
+}
+
 /// Opens a channel to a device, trying every way to get there.
 pub fn connect(
     config: &Config,
@@ -121,7 +165,10 @@ pub fn connect(
 ) -> Result<Channel> {
     let started = Instant::now();
     let (results, incoming) = mpsc::channel();
+    // Attempts still running.
+    let running = Cell::new(0);
     let attempt = |from: Way, open: Box<dyn FnOnce() -> Result<Link> + Send>| {
+        running.set(running.get() + 1);
         let (config, results, id) = (config.clone(), results.clone(), device.id);
         std::thread::spawn(move || {
             let channel = open().map(|link| Channel::connect(link, &config, id).ok());
@@ -130,10 +177,10 @@ pub fn connect(
     };
     let mut tried = HashSet::new();
     let mut wrong_device = false;
-    let mut internet = None;
+    let mut far_away = None;
 
     if let Some(address) = device.address.clone() {
-        attempt(Way::Address, Box::new(move || dial(&resolve(&address))));
+        attempt(Way::Address, Box::new(move || Ok(dial(&resolve(&address))?.into())));
     }
     loop {
         if cancel.load(Ordering::Relaxed) {
@@ -141,7 +188,7 @@ pub fn connect(
         }
         for address in network.addresses(device.id) {
             if tried.insert(address) {
-                attempt(Way::Nearby, Box::new(move || dial(&[address])));
+                attempt(Way::Nearby, Box::new(move || Ok(dial(&[address])?.into())));
             }
         }
         // The local network is faster, so it goes first if there is a chance
@@ -149,26 +196,38 @@ pub fn connect(
         let elsewhere = if tried.is_empty() && device.address.is_none() {
             network.age() > Duration::from_secs(1)
         } else {
-            started.elapsed() > Duration::from_secs(2)
+            running.get() == 0 || started.elapsed() > Duration::from_secs(2)
         };
-        if elsewhere && internet.is_none() && network.internet.is_on() {
-            internet = Some(true);
-            let (over, id) = (network.internet.clone(), device.id);
-            attempt(Way::Internet, Box::new(move || Ok(over.connect(id)?.into())));
+        if elsewhere
+            && far_away.is_none()
+            && let Some(far) = network.far()
+        {
+            far_away = Some(true);
+            let id = device.id;
+            attempt(Way::Far, Box::new(move || far.connect(id)));
         }
-        match incoming.recv_timeout(Duration::from_millis(50)) {
-            Ok((_, Ok(Some(channel)))) => return Ok(channel),
-            Ok((Way::Address, Ok(None))) => wrong_device = true,
-            Ok((Way::Internet, _)) => internet = Some(false),
-            _ => {}
+        if let Ok((way, result)) = incoming.recv_timeout(Duration::from_millis(50)) {
+            running.set(running.get() - 1);
+            match (way, result) {
+                (_, Ok(Some(channel))) => return Ok(channel),
+                (Way::Address, Ok(None)) => wrong_device = true,
+                (Way::Far, _) => far_away = Some(false),
+                _ => {}
+            }
         }
-        if started.elapsed() > CONNECT_TIMEOUT && internet != Some(true) {
+        // A server knows who is online, so there's nothing left to wait for.
+        if far_away == Some(false) && running.get() == 0 && network.server.is_on() {
+            break;
+        }
+        if started.elapsed() > CONNECT_TIMEOUT && far_away != Some(true) {
             break;
         }
     }
     let address = device.address.as_deref().unwrap_or_default();
     Err(if wrong_device {
         format!("{address} answered, but it doesn't have the ID {}", device.id)
+    } else if network.server.is_on() {
+        format!("Can't reach {}. Check that it's online and uses the same server", device.name)
     } else if network.internet.is_on() {
         format!("Can't reach {}. Check that QuickFS is open there and it's online", device.name)
     } else {
@@ -185,21 +244,22 @@ enum Way {
     /// Where the user says it is.
     Address,
     Nearby,
-    Internet,
+    /// Over the internet, or through a server.
+    Far,
 }
 
-fn dial(addresses: &[SocketAddr]) -> Result<Link> {
+pub(crate) fn dial(addresses: &[SocketAddr]) -> Result<TcpStream> {
     let mut result = Err("Unknown address".into());
     for address in addresses {
         match TcpStream::connect_timeout(address, CONNECT_TIMEOUT) {
-            Ok(stream) => return Ok(stream.into()),
+            Ok(stream) => return Ok(stream),
             Err(e) => result = Err(e.into()),
         }
     }
     result
 }
 
-fn resolve(address: &str) -> Vec<SocketAddr> {
+pub(crate) fn resolve(address: &str) -> Vec<SocketAddr> {
     let found = address.to_socket_addrs().or_else(|_| (address, DEFAULT_PORT).to_socket_addrs());
     found.map(Iterator::collect).unwrap_or_default()
 }
@@ -390,7 +450,7 @@ impl<S: FnMut(Status)> Transfer<'_, S> {
     /// Bytes that left but may not have arrived. Megabytes over the internet,
     /// but too little to matter on the local network.
     fn on_the_way(&self) -> u64 {
-        if self.channel.is_over_internet() { self.sent - self.arrived } else { 0 }
+        if self.channel.is_far() { self.sent - self.arrived } else { 0 }
     }
 
     fn report(&mut self, file: &str) {

@@ -1,11 +1,14 @@
 //! Where things are in the window, and what they look like.
 
 use crate::draw::*;
-use crate::state::{App, OutcomeKind, Question, Reach, Row, Sending};
+use crate::state::{App, Entry, Field, NodeKind, OutcomeKind, Page, Question, Reach, Row, Sending};
 use fltk::draw;
 use fltk::prelude::*;
+use quickfs::client::Status;
+use quickfs::config::Role;
 use quickfs::human_bytes;
-use std::time::Duration;
+use quickfs::letters::LetterId;
+use quickfs::receive::Wants;
 
 pub const WIDTH: i32 = 320;
 pub const HEIGHT: i32 = 500;
@@ -15,12 +18,17 @@ const ROW: i32 = 36;
 const FOOTER: i32 = 50;
 /// The drop area never gets smaller than this, however long the list is.
 const MIN_DROP: i32 = 156;
+/// A line in the list of settings, and one about files that are pending.
+const LINE: i32 = 30;
+const PENDING_LINE: i32 = 24;
 
 /// What is under the pointer.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Hit {
     Nothing,
     Settings,
+    Network,
+    Node(usize),
     CopyId,
     Row(usize),
     RemoveRow(usize),
@@ -33,11 +41,15 @@ pub enum Hit {
     Notice,
     Folder,
     Internet,
-    Disallow(usize),
+    Role(Role),
+    Server,
+    RemoveEntry(usize),
+    TakeBack(LetterId),
 }
 
 pub struct Layout {
     settings: Area,
+    network: Area,
     id: Area,
     /// Visible rows, starting with `App::first_row`.
     pub rows: Vec<Area>,
@@ -47,10 +59,18 @@ pub struct Layout {
     button: Area,
     buttons: [Area; 2],
     footer: Area,
+    /// Files that wait for the selected device, above the footer.
+    pending: Vec<Area>,
     folder: Area,
+    /// Client and server.
+    roles: [Area; 2],
     internet: Area,
-    /// Visible devices on the settings page.
-    pub allowed: Vec<Area>,
+    pub server: Area,
+    /// Visible lines of the list on the settings page.
+    pub entries: Vec<Area>,
+    /// Where devices are in the picture of the network, and how big.
+    nodes: Vec<(i32, i32)>,
+    radius: i32,
 }
 
 impl App {
@@ -65,11 +85,27 @@ impl App {
         let button = |x, w| Area { x, y: drop.y + drop.h - 42, w, h: 28 };
         let middle = drop.x + drop.w / 2;
 
-        let allowed_top = HEADER + 156;
-        let room = ((h - FOOTER - allowed_top) / ROW).max(1) as usize;
-        let allowed = (self.allowed.len() - self.first_allowed).min(room);
+        let lines = self.pending_here().count().min(if drop.h > 220 { 4 } else { 2 });
+        let pending_top = drop.y + drop.h - 8 - lines as i32 * PENDING_LINE;
+        let pending = |n: usize| Area {
+            x: drop.x + 14,
+            y: pending_top + n as i32 * PENDING_LINE,
+            w: drop.w - 28,
+            h: PENDING_LINE,
+        };
+
+        // A server has no choice about the internet, but more to explain.
+        let (server, entries_top) = match self.config.role {
+            Role::Client => (HEADER + 186, HEADER + 238),
+            Role::Server => (HEADER + 136, HEADER + 224),
+        };
+        let room = ((h - FOOTER - entries_top) / LINE).max(1) as usize;
+        let entries = (self.entries.len() - self.first_entry).min(room);
+        let role = |n| Area { x: w - MARGIN - 136 + n * 68, y: HEADER + 76, w: 68, h: 30 };
+        let (nodes, radius) = self.place_nodes(w, h);
         Layout {
             settings: Area { x: w - MARGIN - 26, y: 8, w: 34, h: 30 },
+            network: Area { x: w - MARGIN - 58, y: 8, w: 32, h: 30 },
             id: Area { x: 0, y: 34, w, h: 28 },
             rows: (0..visible).map(row).collect(),
             add,
@@ -77,12 +113,34 @@ impl App {
             button: button(middle - 42, 84),
             buttons: [button(middle - 100, 94), button(middle + 6, 94)],
             footer: Area { x: MARGIN, y: h - FOOTER, w: inner, h: FOOTER },
+            pending: (0..lines).map(pending).collect(),
             folder: Area { x: MARGIN, y: HEADER + 24, w: inner, h: 42 },
-            internet: Area { x: MARGIN, y: HEADER + 78, w: inner, h: 42 },
-            allowed: (0..allowed)
-                .map(|n| Area { x: MARGIN, y: allowed_top + n as i32 * ROW, w: inner, h: ROW })
+            roles: [role(0), role(1)],
+            internet: Area { x: MARGIN, y: HEADER + 116, w: inner, h: 42 },
+            server: Area { x: MARGIN, y: server, w: inner, h: 42 },
+            entries: (0..entries)
+                .map(|n| Area { x: MARGIN, y: entries_top + n as i32 * LINE, w: inner, h: LINE })
                 .collect(),
+            nodes,
+            radius,
         }
+    }
+
+    /// Spreads devices around the one in the middle.
+    fn place_nodes(&self, w: i32, h: i32) -> (Vec<(i32, i32)>, i32) {
+        // More don't fit.
+        let (many, max) = if h < 460 { (3, 8) } else { (7, 14) };
+        let around = (self.nodes.len() - 1).min(max);
+        let radius = if around > many { 13 } else { 21 };
+        let (top, bottom) = (HEADER + 12 + radius, h - FOOTER - 44 - radius - 32);
+        let middle = (w / 2, (top + bottom) / 2);
+        let (across, down) = ((w / 2 - MARGIN - 44) as f64, (bottom - top) as f64 / 2.0);
+        let mut places = vec![middle];
+        places.extend((0..around).map(|n| {
+            let angle = (n as f64 / around as f64 - 0.25) * std::f64::consts::TAU;
+            (middle.0 + (across * angle.cos()) as i32, middle.1 + (down * angle.sin()) as i32)
+        }));
+        (places, radius)
     }
 
     pub fn hit(&self, layout: &Layout, point: (i32, i32)) -> Hit {
@@ -92,6 +150,9 @@ impl App {
         if layout.settings.holds(point) {
             return Hit::Settings;
         }
+        if self.page == Page::Devices && layout.network.holds(point) {
+            return Hit::Network;
+        }
         if layout.id.holds(point) {
             return Hit::CopyId;
         }
@@ -100,16 +161,35 @@ impl App {
                 && self.notice.as_ref().is_some_and(|notice| notice.action.is_some());
             return if clickable { Hit::Notice } else { Hit::Nothing };
         }
-        if self.settings_open {
-            if layout.folder.holds(point) {
-                return Hit::Folder;
-            }
-            if layout.internet.holds(point) {
-                return Hit::Internet;
-            }
-            return match row_at(&layout.allowed) {
-                Some(n) if at_the_end(&layout.allowed[n], 70) => {
-                    Hit::Disallow(self.first_allowed + n)
+        if self.page == Page::Settings {
+            let role = layout.roles.iter().position(|area| area.holds(point));
+            return match row_at(&layout.entries) {
+                Some(n) if at_the_end(&layout.entries[n], 70) => {
+                    let index = self.first_entry + n;
+                    match self.entries[index] {
+                        Entry::Allowed(..) | Entry::Member(..) => Hit::RemoveEntry(index),
+                        _ => Hit::Nothing,
+                    }
+                }
+                _ if role.is_some() => Hit::Role([Role::Client, Role::Server][role.unwrap()]),
+                _ if layout.folder.holds(point) => Hit::Folder,
+                _ if layout.server.holds(point) => Hit::Server,
+                _ if self.config.role == Role::Client && layout.internet.holds(point) => {
+                    Hit::Internet
+                }
+                _ => Hit::Nothing,
+            };
+        }
+        if self.page == Page::Network {
+            let near = |(x, y): &(i32, i32)| {
+                let (x, y, reach) = (point.0 - x, point.1 - y, layout.radius + 4);
+                x * x + y * y <= reach * reach
+            };
+            return match layout.nodes.iter().position(near) {
+                // Only devices that can be selected or added lead somewhere.
+                Some(n) if self.nodes[n].saved => Hit::Node(n),
+                Some(n) if self.nodes[n].online && self.nodes[n].id != Some(self.config.id) => {
+                    Hit::Node(n)
                 }
                 _ => Hit::Nothing,
             };
@@ -117,7 +197,7 @@ impl App {
         if let Some(n) = row_at(&layout.rows) {
             let index = self.first_row + n;
             return match &self.rows[index] {
-                Row::Heading => Hit::Nothing,
+                Row::Heading(_) => Hit::Nothing,
                 Row::Saved { .. } if at_the_end(&layout.rows[n], 30) => Hit::RemoveRow(index),
                 _ => Hit::Row(index),
             };
@@ -142,6 +222,13 @@ impl App {
         if self.sending.is_some() {
             return if cancel { Hit::CancelSending } else { Hit::Nothing };
         }
+        for (line, pending) in layout.pending.iter().zip(self.pending_here()) {
+            // All the way to the edge, as the × is small.
+            if (Area { w: line.w + 14, ..*line }).holds(point) {
+                let end = at_the_end(line, 26);
+                return if end { Hit::TakeBack(pending.letter) } else { Hit::Nothing };
+            }
+        }
         if self.device().is_some() { Hit::Drop } else { Hit::Nothing }
     }
 
@@ -150,42 +237,56 @@ impl App {
         let layout = self.layout(w, h);
         fill(Area { x: 0, y: 0, w, h }, theme.back);
         self.paint_header(&layout, w);
-        if self.settings_open {
-            self.paint_settings(&layout);
-        } else {
-            for (n, row) in layout.rows.iter().enumerate() {
-                self.paint_row(self.first_row + n, row);
+        match self.page {
+            Page::Settings => self.paint_settings(&layout),
+            Page::Network => self.paint_network(&layout, w),
+            Page::Devices => {
+                for (n, row) in layout.rows.iter().enumerate() {
+                    self.paint_row(self.first_row + n, row);
+                }
+                if self.editing == Some(Field::DeviceId) {
+                    // The text field itself sits on top of this.
+                    let field = Area { h: layout.add.h - 4, ..layout.add };
+                    rounded(field, theme.muted, 8);
+                    rounded(field.inset(1), theme.surface, 7);
+                } else {
+                    let y = baseline(&layout.add, 14);
+                    text("+  Add by ID", TEXT, 14, theme.ink, layout.add.x + 10, y);
+                }
+                self.paint_drop_area(&layout);
             }
-            if self.adding {
-                // The text field itself sits on top of this.
-                let field = Area { h: layout.add.h - 4, ..layout.add };
-                rounded(field, theme.muted, 8);
-                rounded(field.inset(1), theme.surface, 7);
-            } else {
-                let y = baseline(&layout.add, 14);
-                text("+  Add by ID", TEXT, 14, theme.ink, layout.add.x + 10, y);
-            }
-            self.paint_drop_area(&layout);
         }
         self.paint_footer(&layout.footer);
     }
 
     fn paint_header(&self, layout: &Layout, w: i32) {
         let theme = &self.theme;
-        let icon = layout.settings;
-        if self.settings_open {
+        if self.page != Page::Devices {
             text_right("Done", BOLD, 13, theme.ink, w - MARGIN, 26);
-        } else if let Some(gear) = self.gear.borrow_mut().as_mut() {
-            gear.draw(icon.x + icon.w - 26, icon.y + 6, 18, 18);
+        } else {
+            for (icon, area) in [(&self.graph, layout.network), (&self.gear, layout.settings)] {
+                if let Some(icon) = icon.borrow_mut().as_mut() {
+                    icon.draw(area.x + area.w - 26, area.y + 6, 18, 18);
+                }
+            }
         }
-        let name = if self.settings_open { "Settings" } else { &self.config.name };
-        let name = fit(name, TEXT, 13, icon.x - MARGIN - 8);
+        let name = match self.page {
+            Page::Devices => &self.config.name,
+            Page::Settings => "Settings",
+            Page::Network => "Network",
+        };
+        let name = fit(name, TEXT, 13, layout.network.x - MARGIN - 8);
         text(&name, TEXT, 13, theme.muted, MARGIN, 26);
 
         text(&self.config.id.to_string(), MONO, 20, theme.ink, MARGIN, 54);
-        let copied = self.copied.is_some_and(|t| t.elapsed() < Duration::from_millis(1500));
-        let label = if copied { "Copied" } else { "Copy" };
-        text_right(label, TEXT, 12, theme.muted, w - MARGIN, 53);
+        text_right(self.copy_label(Hit::CopyId), TEXT, 12, theme.muted, w - MARGIN, 53);
+    }
+
+    fn copy_label(&self, hit: Hit) -> &'static str {
+        match self.copied {
+            Some((what, at)) if what == hit && at.elapsed().as_millis() < 1500 => "Copied",
+            _ => "Copy",
+        }
     }
 
     fn paint_settings(&self, layout: &Layout) {
@@ -200,25 +301,167 @@ impl App {
         let path = fit(&self.short_folder(), TEXT, 14, folder.w - 36 - button);
         text(&path, TEXT, 14, theme.ink, folder.x + 12, y);
 
-        let internet = layout.internet;
-        let on = self.config.internet;
-        text("Reach devices anywhere", TEXT, 14, theme.ink, internet.x, internet.y + 16);
-        let line = "Uses the internet. Off keeps to this network";
-        text(line, TEXT, 12, theme.muted, internet.x, internet.y + 34);
-        switch(internet.x + internet.w - 38, internet.y + 3, on, theme);
+        let role = self.config.role;
+        let y = baseline(&layout.roles[0], 14);
+        text("This device is a", TEXT, 14, theme.ink, folder.x, y);
+        choice(["Client", "Server"], &layout.roles, (role == Role::Server) as usize, theme);
 
-        let top = internet.y + internet.h + 30;
-        text("Can send files here", TEXT, 13, theme.muted, folder.x, top);
-        for (n, row) in layout.allowed.iter().enumerate() {
-            let (_, name) = &self.allowed[self.first_allowed + n];
-            let y = baseline(row, 14);
-            let button = text_right("Remove", TEXT, 13, theme.muted, row.x + row.w, y);
-            text(&fit(name, TEXT, 14, row.w - button - 16), TEXT, 14, theme.ink, row.x, y);
+        let server = layout.server;
+        let title = server.y - 9;
+        rounded(server, theme.line, 9);
+        rounded(server.inset(1), theme.surface, 8);
+        let y = baseline(&server, 14);
+        match role {
+            Role::Client => {
+                let internet = layout.internet;
+                let on = self.config.internet;
+                text("Reach devices anywhere", TEXT, 14, theme.ink, internet.x, internet.y + 16);
+                let line = match self.config.server {
+                    Some(_) => "Through your server. Off keeps to this network",
+                    None => "Uses the internet. Off keeps to this network",
+                };
+                text(line, TEXT, 12, theme.muted, internet.x, internet.y + 34);
+                switch(internet.x + internet.w - 38, internet.y + 3, on, theme);
+
+                text("Own server", TEXT, 13, theme.muted, server.x, title);
+                let (status, color) = match &self.server {
+                    _ if self.config.server.is_none() => ("Not used".to_string(), theme.muted),
+                    Status::Off => ("Off".to_string(), theme.muted),
+                    Status::Connecting => ("Connecting".to_string(), theme.muted),
+                    Status::Waiting => ("Waiting for a yes there".to_string(), theme.muted),
+                    Status::Refused => ("It said no".to_string(), theme.bad),
+                    Status::Failed(reason) => (reason.clone(), theme.bad),
+                    Status::Connected(name) => (format!("Connected to {name}"), theme.good_text),
+                };
+                let status = fit(&status, TEXT, 13, server.w - 90);
+                text_right(&status, TEXT, 13, color, server.x + server.w, title);
+                if self.editing != Some(Field::Server) {
+                    let address = self.config.server.as_ref().map(|server| &server.address);
+                    let label = if address.is_some() { "Change" } else { "Set" };
+                    let button = text_right(label, BOLD, 13, theme.ink, right, y);
+                    let color = if address.is_some() { theme.ink } else { theme.muted };
+                    let address = address.map_or("None", |address| address.as_str());
+                    let address = fit(address, TEXT, 14, server.w - 36 - button);
+                    text(&address, TEXT, 14, color, server.x + 12, y);
+                }
+            }
+            Role::Server => {
+                text("On other devices, enter", TEXT, 13, theme.muted, server.x, title);
+                let button =
+                    text_right(self.copy_label(Hit::Server), BOLD, 13, theme.ink, right, y);
+                let (address, public) = &self.address;
+                let address = fit(address, TEXT, 14, server.w - 36 - button);
+                text(&address, TEXT, 14, theme.ink, server.x + 12, y);
+                let port = self.config.port;
+                let note = if *public {
+                    format!("Works from anywhere, as long as no firewall blocks TCP port {port}.")
+                } else {
+                    format!(
+                        "Works in this network. From others, use its public address and forward TCP port {port}."
+                    )
+                };
+                for (n, line) in wrap(&note, TEXT, 12, server.w).iter().enumerate() {
+                    let y = server.y + server.h + 17 + n as i32 * 16;
+                    text(line, TEXT, 12, theme.muted, server.x, y);
+                }
+            }
         }
-        if self.allowed.is_empty() {
-            let line = "Nobody yet. New devices ask you first.";
-            text(line, TEXT, 13, theme.ink, folder.x, top + 26);
+
+        for (n, line) in layout.entries.iter().enumerate() {
+            let y = baseline(line, 14);
+            match &self.entries[self.first_entry + n] {
+                Entry::Heading(title) => text(title, TEXT, 13, theme.muted, line.x, y),
+                Entry::Empty(what) => text(what, TEXT, 13, theme.ink, line.x, y),
+                Entry::Allowed(_, name) | Entry::Member(_, name) => {
+                    let button = text_right("Remove", TEXT, 13, theme.muted, line.x + line.w, y);
+                    let name = fit(name, TEXT, 14, line.w - button - 16);
+                    text(&name, TEXT, 14, theme.ink, line.x, y);
+                }
+            }
         }
+        // Shows that there is more to scroll to.
+        let (shown, all) = (layout.entries.len() as i32, self.entries.len() as i32);
+        if shown < all {
+            let track =
+                Area { x: folder.x + folder.w + 5, y: layout.entries[0].y, w: 4, h: shown * LINE };
+            let y = track.y + track.h * self.first_entry as i32 / all;
+            rounded(Area { y, h: track.h * shown / all, ..track }, theme.line, 2);
+        }
+    }
+
+    /// Who is connected to whom.
+    fn paint_network(&self, layout: &Layout, w: i32) {
+        let theme = &self.theme;
+        let (places, radius) = (&layout.nodes, layout.radius);
+        let nodes = || self.nodes.iter().zip(places);
+        let me = nodes().find(|(node, _)| node.id == Some(self.config.id)).map(|(_, at)| *at);
+        for (node, place) in nodes().skip(1) {
+            if node.linked {
+                link(places[0], *place, node.online && self.nodes[0].online, theme);
+            }
+        }
+        // These don't need anything in between.
+        for (node, place) in nodes().filter(|(node, _)| node.nearby) {
+            if let Some(me) = me
+                && !(node.linked && me == places[0])
+            {
+                link(me, *place, true, theme);
+            }
+        }
+
+        for (n, (node, place)) in nodes().enumerate() {
+            let (back, ink) = match (node.kind, node.online) {
+                (NodeKind::Me, _) => (theme.ink, theme.back),
+                (_, true) => (theme.good, theme.surface),
+                (_, false) => (theme.back, theme.muted),
+            };
+            // Keeps lines from touching.
+            disc(*place, radius + 4, theme.back);
+            if node.kind == NodeKind::Server {
+                disc(*place, radius + 4, if node.online { back } else { theme.muted });
+                disc(*place, radius + 2, theme.back);
+            }
+            disc(*place, radius, if node.online { back } else { theme.muted });
+            disc(*place, radius - 1, back);
+            let letter: String = node.name.chars().take(1).flat_map(char::to_uppercase).collect();
+            let size = radius * 5 / 6;
+            let around = Area { x: place.0 - 40, y: place.1 - radius, w: 80, h: 2 * radius };
+            centered(&letter, BOLD, size, ink, &around, baseline(&around, size));
+
+            let small = radius < 20;
+            let label = Area { x: place.0 - 46, w: if small { 72 } else { 92 }, ..around };
+            let label = Area { x: place.0 - label.w / 2, ..label };
+            let y = place.1 + radius + if small { 13 } else { 17 };
+            let name = fit(&node.name, TEXT, 12, label.w);
+            let detail = match small && n > 0 {
+                true => String::new(),
+                false => fit(&node.detail, TEXT, 11, if n == 0 { 150 } else { label.w }),
+            };
+            // Lines may go through here.
+            draw::set_font(TEXT, 12);
+            let width = (draw::width(&name) as i32).max(draw::width(&detail) as i32) + 4;
+            let top = place.1 + radius + 4;
+            let bottom = if detail.is_empty() { y + 4 } else { y + 18 };
+            fill(Area { x: place.0 - width / 2, y: top, w: width, h: bottom - top }, theme.back);
+            centered(&name, TEXT, 12, theme.ink, &label, y);
+            centered(&detail, TEXT, 11, theme.muted, &label, y + 14);
+        }
+
+        let hidden = self.nodes.len() - places.len();
+        let line = match &self.server {
+            _ if hidden > 0 => format!("And {hidden} more"),
+            _ if self.nodes.len() == 1 => "Add a device, and it shows up here".into(),
+            Status::Connected(_) => "Connected through your server".into(),
+            Status::Off if self.config.internet => "Devices talk directly, without a server".into(),
+            Status::Off => "Only devices on this network can be reached".into(),
+            Status::Waiting => "Someone at the server has to say yes first".into(),
+            Status::Refused => "The server said no".into(),
+            Status::Connecting => "Connecting to the server".into(),
+            Status::Failed(reason) => reason.clone(),
+        };
+        let area = Area { x: 0, y: 0, w, h: 0 };
+        let line = fit(&line, TEXT, 12, w - 2 * MARGIN);
+        centered(&line, TEXT, 12, theme.muted, &area, layout.footer.y - 6);
     }
 
     /// The download folder, with `~` for the home folder.
@@ -239,10 +482,10 @@ impl App {
         let left = row.x + 30;
         let right = row.x + row.w - 12;
         match &self.rows[index] {
-            Row::Heading => {
-                text("On this network", TEXT, 12, theme.muted, row.x, row.y + row.h - 9);
+            Row::Heading(title) => {
+                text(title, TEXT, 12, theme.muted, row.x, row.y + row.h - 9);
             }
-            Row::Nearby { label, .. } => {
+            Row::Found { label, .. } => {
                 if hovered {
                     rounded(box_, theme.line, 8);
                 }
@@ -251,7 +494,7 @@ impl App {
                 let name = fit(label, TEXT, 14, right - button - 12 - left);
                 text(&name, TEXT, 14, theme.ink, left, y);
             }
-            Row::Saved { device, label, reach } => {
+            Row::Saved { device, label, reach, pending } => {
                 let selected = Some(device.id) == self.selected;
                 let (ink, back) = match (selected, hovered) {
                     (true, _) => (theme.back, theme.ink),
@@ -269,16 +512,19 @@ impl App {
                 if !online {
                     draw::draw_circle_fill(row.x + 13, middle - 2, 5, back);
                 }
+                let how = match reach {
+                    _ if *pending => "pending…",
+                    Reach::Internet => "internet",
+                    Reach::Server => "server",
+                    Reach::Nearby | Reach::Offline => "",
+                };
                 let mut end = right;
                 if hovered {
-                    draw::set_draw_color(ink);
-                    draw::set_line_style(draw::LineStyle::Solid, 1);
-                    draw::draw_line(end - 8, middle - 4, end, middle + 4);
-                    draw::draw_line(end - 8, middle + 4, end, middle - 4);
+                    cross(end, middle, ink);
                     end -= 18;
-                } else if *reach == Reach::Internet {
+                } else if !how.is_empty() {
                     let color = if selected { theme.line } else { theme.muted };
-                    end -= text_right("internet", TEXT, 12, color, end, y) + 12;
+                    end -= text_right(how, TEXT, 12, color, end, y) + 12;
                 }
                 text(&fit(label, TEXT, 14, end - left), TEXT, 14, ink, left, y);
             }
@@ -308,10 +554,18 @@ impl App {
             } else {
                 self.paint_waiting(&sending.device, sending.waiting, layout);
             }
-        } else if let Some(outcome) = &self.outcome {
+            return;
+        }
+        if question.is_some() || dragging || self.asking.is_some() {
+            return;
+        }
+        // Pending files take the lower part.
+        let area = Area { h: area.h - layout.pending.len() as i32 * PENDING_LINE, ..area };
+        self.paint_pending(layout);
+        if let Some(outcome) = &self.outcome {
             let color = match outcome.kind {
                 OutcomeKind::Sent => theme.good_text,
-                OutcomeKind::Cancelled => theme.ink,
+                OutcomeKind::Pending | OutcomeKind::Cancelled => theme.ink,
                 OutcomeKind::Failed => theme.bad,
             };
             // The bar a transfer filled stays, full, until the next one.
@@ -323,12 +577,32 @@ impl App {
         } else if let Some(device) = self.device() {
             let detail = format!("to send them to {}\nor click to choose", device.name);
             self.paint_message("Drop files here", theme.ink, &detail, &area, false);
-        } else if self.has_nearby() {
+        } else if self.found_any() {
             let detail = "Choose one from the list above. It'll be asked for permission.";
             self.paint_message("Add a device", theme.ink, detail, &area, false);
         } else {
             let detail = "Open QuickFS on another device on this network, or add one by its ID";
             self.paint_message("Looking for devices", theme.ink, detail, &area, false);
+        }
+    }
+
+    /// Files that wait on the server for the selected device.
+    fn paint_pending(&self, layout: &Layout) {
+        let theme = &self.theme;
+        let Some(first) = layout.pending.first() else { return };
+        fill(Area { y: first.y - 6, h: 1, ..*first }, theme.line);
+        let hidden = self.pending_here().count() - layout.pending.len();
+        for (n, (line, pending)) in layout.pending.iter().zip(self.pending_here()).enumerate() {
+            let y = baseline(line, 13);
+            let right = line.x + line.w;
+            cross(right, line.y + line.h / 2, theme.muted);
+            let label = match hidden {
+                1.. if n + 1 == layout.pending.len() => format!("pending…  +{hidden}"),
+                _ => "pending…".into(),
+            };
+            let label = text_right(&label, TEXT, 13, theme.muted, right - 18, y);
+            let what = fit(&pending.what, TEXT, 13, line.w - label - 30);
+            text(&what, TEXT, 13, theme.ink, line.x, y);
         }
     }
 
@@ -362,7 +636,11 @@ impl App {
         let middle = area.y + (area.h - 42) / 2;
         let name = fit(&question.name, BOLD, 17, area.w - 32);
         centered(&name, BOLD, 17, theme.ink, &area, middle - 14);
-        centered("wants to send you files. Allow it?", TEXT, 13, theme.ink, &area, middle + 8);
+        let wants = match question.wants {
+            Wants::Send => "wants to send you files. Allow it?",
+            Wants::Server => "wants to use this server. Allow it?",
+        };
+        centered(wants, TEXT, 13, theme.ink, &area, middle + 8);
         let id = format!("ID {}", question.id);
         centered(&id, TEXT, 12, theme.muted, &area, middle + 28);
         button("No", &layout.buttons[0], false, theme);
@@ -389,7 +667,10 @@ impl App {
         let width = area.w - 32;
         let part = sending.done as f64 / sending.total.max(1) as f64;
 
-        let device = fit(&format!(" to {}", sending.device), TEXT, 13, width / 2);
+        let device = match sending.posting {
+            true => " to your server".into(),
+            false => fit(&format!(" to {}", sending.device), TEXT, 13, width / 2),
+        };
         let name = sending.file.rsplit('/').next().unwrap_or_default();
         let name = fit(name, TEXT, 13, width - draw::width(&device) as i32);
         centered(&(name + &device), TEXT, 13, theme.ink, &area, middle - 18);
@@ -454,4 +735,12 @@ impl App {
 
 fn bar_in(area: &Area, y: i32) -> Area {
     Area { x: area.x + 16, y, w: area.w - 32, h: 14 }
+}
+
+/// An × that ends at `right`.
+fn cross(right: i32, middle: i32, color: fltk::enums::Color) {
+    draw::set_draw_color(color);
+    draw::set_line_style(draw::LineStyle::Solid, 1);
+    draw::draw_line(right - 8, middle - 4, right, middle + 4);
+    draw::draw_line(right - 8, middle + 4, right, middle - 4);
 }

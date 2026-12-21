@@ -2,12 +2,15 @@
 //!
 //! See `PROTOCOL.md` for what goes over the wire.
 
+pub mod client;
 pub mod config;
 pub mod discovery;
 pub mod id;
 pub mod internet;
+pub mod letters;
 pub mod receive;
 pub mod send;
+pub mod server;
 pub mod wire;
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;

@@ -25,7 +25,8 @@ devices on the network. Anyone can announce any name, so show it but don't trust
 
 The default TCP port is 47820. Devices listen on IPv4.
 
-Devices on other networks are found [by their ID alone](#over-the-internet).
+Devices on other networks are found [by their ID alone](#over-the-internet), or
+[through a server](#servers) if one is set.
 
 On iOS this works with `NWBrowser` (use `bonjourWithTXTRecord` to get the names) and
 `NWListener`, and needs no multicast entitlement. List `_quickfs._tcp` under
@@ -108,15 +109,15 @@ Each decrypted message is one byte for its kind, then a body of up to 65,518 byt
 | `E` end | sender | empty |
 | `Y` yes | receiver | empty |
 | `N` no | receiver | empty |
-| `P` progress | receiver | `u64` bytes of data received so far. [Over the internet](#over-the-internet) only |
+| `P` progress | receiver | `u64` bytes of data received so far. [Over the internet](#over-the-internet) and through [servers](#servers) only |
 | `S` saved | receiver | empty |
 | `X` abort | either | the reason, to show to the user |
 
 Once its offer is accepted, the sender sends an `F` for each file, followed by exactly as
 many bytes of `D` as it announced, and an `E` at the end. The receiver answers `S` once
 everything is on disk.
-Before that it only speaks to report progress over the internet, or to abort, so a sender
-should look out for `X` now and then.
+Before that it only speaks to report progress, or to abort, so a sender should look out for
+`X` now and then.
 
 Flags: `1` the file is executable, `2` this is a folder (size 0, no data).
 
@@ -125,3 +126,81 @@ Paths are relative and use `/`. The receiver must refuse paths with empty parts,
 together, those with the same first path part, have to be sent one after the other.
 
 There is no limit on file size other than what fits in a `u64`.
+
+## Servers
+
+A device can act as a server for others. It listens for them on the same TCP port as for
+everything else, and they connect to it like to any device, with the handshake above. A
+client is told the server's address by its user, along with the ID or without. Without, it
+remembers the ID that answers the first time and accepts no other from then on. A device
+that has a server doesn't use iroh.
+
+What a client wants is in the first message of a connection:
+
+| Kind | Body | Answer |
+| --- | --- | --- |
+| `J` join | `1` to ask to be registered, else `0` | `Y`. The connection stays open, see below |
+| `Q` look | the same | `Y`, then one `V` |
+| `C` call | ID | `Y`, then the connection leads to that device. Or `X` if it's offline |
+| `T` take | `u64` number of a call | `Y`, then the connection leads to the caller |
+| `M` post | ID | `Y` with that device's 32 byte public key and a 16 byte letter ID |
+| `G` collect | letter ID | the letter |
+| `W` forget | letter ID | `Y` |
+
+IDs are the 12 characters without dashes. `N` means that the client isn't registered. If it
+asked to be, the server's owner has 2 minutes to say yes, like with
+[permissions](#permission). Someone who said no shouldn't be asked again and again, so send
+`0` after that. Being registered has nothing to do with being allowed to send files.
+
+A device that isn't a server answers all of these with `X`.
+
+### Staying in touch
+
+A client that accepts files keeps a connection open that began with `J`. The server counts
+it as online for that long. On this connection the server sends
+
+- `V` view, at first and whenever something in it changed:
+  - `u16` number of devices, and for each its ID, a byte that is `1` if it's online, and its
+    name after a byte with the name's length. The server itself comes first.
+  - `u16` number of letters waiting for this client, and their IDs.
+  - `u16` number of letters from this client, and for each its ID and a byte: `0` pending,
+    `1` delivered, `2` refused.
+- `R` ring, with the `u64` number of a call. Someone wants to connect.
+- `I` ping, every 20 seconds. The client sends one back. Either side hangs up after 60
+  seconds of silence.
+
+### Calls
+
+To reach a device through the server, a client sends `C`. The server rings that device,
+which has 8 seconds to open a new connection and send `T`. After the `Y` on both sides the
+encryption between client and server ends, and the server passes bytes on in both
+directions without looking at them. The caller now starts another handshake, this time with
+the device it called, and everything goes on as if they were connected directly. As over
+the internet, the receiver reports its progress with `P`.
+
+### Letters
+
+Files for a device that is offline are left on the server as a letter. A letter is what the
+sender would send during a transfer, `O`, `F`, `D` and `E`, without waiting for answers. It
+is encrypted for the receiver with the one-way handshake `Noise_X_25519_ChaChaPoly_SHA256`,
+the prologue `quickfs/2 letter`, and the sender's device name as the payload. As always, a
+`u16` length comes before each Noise message.
+
+The sender asks for the receiver's public key with `M` and **must** check that it hashes to
+the ID it wanted. It then sends the letter's bytes as the bodies of `D` messages, cut up in
+any way, and `E`. The server reports progress with `P` and answers `S` once it has stored
+everything.
+
+The receiver learns about the letter from the next `V` and sends `G` on a new connection.
+The server sends the beginning of the letter, up to 4096 bytes, as one `D`. From that the
+receiver learns who it's from and what's in it. It asks its owner if necessary, and answers
+`Y` or `N`. After `Y` the server sends the rest as `D` messages and `E`, and the receiver
+answers `S` once it has saved the files. If it hangs up without an answer the letter stays,
+so that it can try again later.
+
+The server deletes letters that were delivered or refused, but keeps telling the sender what
+became of them until it sends `W`. The sender can also send `W` earlier, to take the letter
+back.
+
+The server knows who sends letters to whom and how big they are, and nothing else about
+them. It could hold them back, or deliver one twice, but not change or make up any.

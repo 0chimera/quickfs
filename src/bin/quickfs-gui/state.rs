@@ -1,13 +1,17 @@
 //! Everything the window knows, and what happens when something changes.
 
 use crate::draw::Theme;
+use crate::paint::Hit;
 use fltk::app;
 use fltk::image::SvgImage;
-use quickfs::config::{Config, Device, parse_target};
-use quickfs::discovery::Network;
+use quickfs::client;
+use quickfs::config::{Config, Device, Member, Pending, Role, parse_target};
+use quickfs::discovery::{Network, own_address};
 use quickfs::id::DeviceId;
-use quickfs::receive::Event;
+use quickfs::letters::LetterId;
+use quickfs::receive::{Event, Wants};
 use quickfs::send::{self, Sent, Status};
+use quickfs::server::{View, unregister};
 use quickfs::{Result, human_bytes};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -21,6 +25,8 @@ use std::time::{Duration, Instant};
 pub enum Message {
     /// The device being sent to asks its owner first.
     Waiting,
+    /// It's offline, so the server takes the files.
+    Posting,
     Sending {
         file: String,
         done: u64,
@@ -42,6 +48,25 @@ pub enum Message {
     },
     /// Saved devices that are elsewhere, but online.
     Reachable(HashSet<DeviceId>),
+    /// Files were taken back from the server.
+    TookBack {
+        what: String,
+        result: Result<()>,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Page {
+    Devices,
+    Settings,
+    Network,
+}
+
+/// What the text field is for.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Field {
+    DeviceId,
+    Server,
 }
 
 /// How asking a device for permission ended.
@@ -67,6 +92,8 @@ pub struct Sending {
     pub started: Option<Instant>,
     /// Someone at the other device has to allow it first.
     pub waiting: bool,
+    /// It goes to the server, for later.
+    pub posting: bool,
 }
 
 /// A device this one is asking for permission.
@@ -82,6 +109,7 @@ pub struct Question {
     transfer: u64,
     pub id: DeviceId,
     pub name: String,
+    pub wants: Wants,
     answer: Sender<bool>,
 }
 
@@ -95,6 +123,7 @@ pub struct Outcome {
 #[derive(Clone, Copy, PartialEq)]
 pub enum OutcomeKind {
     Sent,
+    Pending,
     Cancelled,
     Failed,
 }
@@ -117,6 +146,8 @@ pub enum Reach {
     Offline,
     Nearby,
     Internet,
+    /// Through this device's own server.
+    Server,
 }
 
 #[derive(Clone, PartialEq)]
@@ -125,14 +156,47 @@ pub enum Row {
         device: Device,
         label: String,
         reach: Reach,
+        /// Files wait for it on the server.
+        pending: bool,
     },
     /// Separates saved devices from the ones below it.
-    Heading,
-    /// Found on this network, but not saved yet.
-    Nearby {
-        device: Device,
-        label: String,
-    },
+    Heading(&'static str),
+    /// Found on this network or the server, but not saved yet.
+    Found { device: Device, label: String },
+}
+
+/// A line in the list at the end of the settings.
+#[derive(Clone, PartialEq)]
+pub enum Entry {
+    Heading(&'static str),
+    Empty(&'static str),
+    /// May send files here.
+    Allowed(DeviceId, String),
+    /// May use this device as its server.
+    Member(DeviceId, String),
+}
+
+/// A device in the picture of the network.
+#[derive(Clone, PartialEq)]
+pub struct Node {
+    /// Unknown until the server was reached once.
+    pub id: Option<DeviceId>,
+    pub name: String,
+    pub detail: String,
+    pub online: bool,
+    pub kind: NodeKind,
+    /// On the same network as this device, so they talk directly.
+    pub nearby: bool,
+    /// Has a line to the middle.
+    pub linked: bool,
+    pub saved: bool,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum NodeKind {
+    Me,
+    Server,
+    Other,
 }
 
 pub struct Incoming {
@@ -152,21 +216,34 @@ pub struct App {
     recheck: Arc<AtomicBool>,
     pub theme: Theme,
     pub gear: RefCell<Option<SvgImage>>,
+    pub graph: RefCell<Option<SvgImage>>,
 
     pub rows: Vec<Row>,
     pub selected: Option<DeviceId>,
     pub first_row: usize,
     /// Row under the pointer.
     pub hovered: Option<usize>,
-    /// The text field for an ID is open.
-    pub adding: bool,
+    /// The text field is open.
+    pub editing: Option<Field>,
     pub dragging: bool,
-    pub copied: Option<Instant>,
+    /// What was copied, and when.
+    pub copied: Option<(Hit, Instant)>,
 
-    pub settings_open: bool,
-    /// Devices that may send files here, for the settings page.
-    pub allowed: Vec<(DeviceId, String)>,
-    pub first_allowed: usize,
+    pub page: Page,
+    /// Who may do what here, for the settings page.
+    pub entries: Vec<Entry>,
+    pub first_entry: usize,
+    /// What others enter to use this device as their server, and whether that
+    /// works from anywhere.
+    pub address: (String, bool),
+
+    /// How things are with the server, and what it told.
+    pub server: client::Status,
+    view: View,
+    /// Files left on the server.
+    pub pending: Vec<Pending>,
+    /// The picture of the network, starting with the middle.
+    pub nodes: Vec<Node>,
 
     pub questions: VecDeque<Question>,
     pub asking: Option<Asking>,
@@ -189,6 +266,7 @@ impl App {
         let theme = Theme::system();
         let mut app = Self {
             gear: RefCell::new(crate::draw::gear(theme.muted, 18)),
+            graph: RefCell::new(crate::draw::graph(theme.muted, 18)),
             config,
             network,
             reachable: HashSet::new(),
@@ -201,12 +279,17 @@ impl App {
             selected: None,
             first_row: 0,
             hovered: None,
-            adding: false,
+            editing: None,
             dragging: false,
             copied: None,
-            settings_open: false,
-            allowed: Vec::new(),
-            first_allowed: 0,
+            page: Page::Devices,
+            entries: Vec::new(),
+            first_entry: 0,
+            address: Default::default(),
+            server: client::Status::Off,
+            view: View::default(),
+            pending: Vec::new(),
+            nodes: Vec::new(),
             questions: VecDeque::new(),
             asking: None,
             waiting: VecDeque::new(),
@@ -227,29 +310,44 @@ impl App {
         })
     }
 
-    pub fn has_nearby(&self) -> bool {
-        self.rows.contains(&Row::Heading)
+    pub fn found_any(&self) -> bool {
+        self.rows.iter().any(|row| matches!(row, Row::Found { .. }))
+    }
+
+    /// What waits on the server for the selected device.
+    pub fn pending_here(&self) -> impl Iterator<Item = &Pending> {
+        self.pending.iter().filter(|pending| Some(pending.to) == self.selected)
     }
 
     /// Picks up changes made elsewhere: on the network or the command line.
     pub fn refresh(&mut self) -> bool {
-        let rows = self.list_devices();
-        let allowed = self.config.allowed().unwrap_or_default();
+        fn replace<T: PartialEq>(old: &mut T, new: T) -> bool {
+            let changed = *old != new;
+            *old = new;
+            changed
+        }
         let latest = self.config.latest();
-        let changed = rows != self.rows
-            || allowed != self.allowed
-            || latest.downloads != self.config.downloads
-            || latest.internet != self.config.internet;
+        let mut changed = replace(&mut self.config.downloads, latest.downloads)
+            | replace(&mut self.config.internet, latest.internet)
+            | replace(&mut self.config.role, latest.role)
+            | replace(&mut self.config.server, latest.server);
+        self.network.follow(&self.config);
+        changed |= replace(&mut self.server, self.network.server.status())
+            | replace(&mut self.view, self.network.server.view())
+            | replace(&mut self.pending, self.config.pending().unwrap_or_default());
+        if self.config.role == Role::Server {
+            changed |= replace(&mut self.address, own_address(&self.config));
+        }
+
+        let (rows, entries, nodes) = (self.list_devices(), self.list_entries(), self.list_nodes());
         if rows.len() != self.rows.len() {
             self.hovered = None;
         }
-        self.rows = rows;
-        self.allowed = allowed;
-        self.config.downloads = latest.downloads;
-        self.config.internet = latest.internet;
-        self.network.internet.switch(latest.internet);
+        changed |= replace(&mut self.rows, rows)
+            | replace(&mut self.entries, entries)
+            | replace(&mut self.nodes, nodes);
         self.first_row = self.first_row.min(self.rows.len().saturating_sub(1));
-        self.first_allowed = self.first_allowed.min(self.allowed.len().saturating_sub(1));
+        self.first_entry = self.first_entry.min(self.entries.len().saturating_sub(1));
         if self.device().is_none() {
             self.selected = match self.rows.first() {
                 Some(Row::Saved { device, .. }) => Some(device.id),
@@ -265,41 +363,156 @@ impl App {
         let reach = |id| {
             if peers.iter().any(|peer| peer.id == id) {
                 Reach::Nearby
-            } else if self.config.internet && self.reachable.contains(&id) {
+            } else if self.view.members.iter().any(|m| m.id == id && m.online) {
+                Reach::Server
+            } else if self.network.internet.is_on() && self.reachable.contains(&id) {
                 Reach::Internet
             } else {
                 Reach::Offline
             }
         };
+        let new = |id| id != self.config.id && !saved.iter().any(|device| device.id == id);
+        let device = |id, name: &str| Device { id, address: None, name: name.to_string() };
         let nearby: Vec<_> = peers
             .iter()
-            .filter(|peer| peer.id != self.config.id && !saved.iter().any(|d| d.id == peer.id))
+            .filter(|peer| new(peer.id))
+            .map(|peer| device(peer.id, &peer.name))
+            .collect();
+        let elsewhere = |id| new(id) && !peers.iter().any(|peer| peer.id == id);
+        let mut registered: Vec<_> = self
+            .view
+            .members
+            .iter()
+            .filter(|member| member.online && elsewhere(member.id))
+            .map(|member| device(member.id, &member.name))
             .collect();
 
         // Two devices may go by the same name. Then their ID tells them apart.
         let names: Vec<_> =
-            saved.iter().map(|d| &d.name).chain(nearby.iter().map(|p| &p.name)).cloned().collect();
-        let label = |name: &String, id: DeviceId| {
-            let shared = names.iter().filter(|other| *other == name).count() > 1;
-            if shared { format!("{name} ({})", &id.to_string()[..4]) } else { name.clone() }
+            saved.iter().chain(&nearby).chain(&registered).map(|d| d.name.clone()).collect();
+        let label = |device: &Device| {
+            let shared = names.iter().filter(|name| **name == device.name).count() > 1;
+            match shared {
+                true => format!("{} ({})", device.name, &device.id.to_string()[..4]),
+                false => device.name.clone(),
+            }
         };
 
         let mut rows: Vec<_> = saved
             .iter()
             .map(|device| Row::Saved {
-                label: label(&device.name, device.id),
+                label: label(device),
                 reach: reach(device.id),
+                pending: self.pending.iter().any(|pending| pending.to == device.id),
                 device: device.clone(),
             })
             .collect();
-        if !nearby.is_empty() {
-            rows.push(Row::Heading);
+        // Other devices are more interesting than the server itself.
+        registered.sort_by_key(|device| self.view.members[0].id == device.id);
+
+        for (heading, found) in [("On this network", nearby), ("On your server", registered)] {
+            if !found.is_empty() {
+                rows.push(Row::Heading(heading));
+            }
+            rows.extend(
+                found.into_iter().map(|device| Row::Found { label: label(&device), device }),
+            );
         }
-        rows.extend(nearby.iter().map(|peer| Row::Nearby {
-            label: label(&peer.name, peer.id),
-            device: Device { id: peer.id, address: None, name: peer.name.clone() },
-        }));
         rows
+    }
+
+    fn list_entries(&self) -> Vec<Entry> {
+        let mut entries = vec![Entry::Heading("Can send files here")];
+        let allowed = self.config.allowed().unwrap_or_default();
+        if allowed.is_empty() {
+            entries.push(Entry::Empty("Nobody yet. New devices ask you first."));
+        }
+        entries.extend(allowed.into_iter().map(|(id, name)| Entry::Allowed(id, name)));
+        if self.config.role == Role::Server {
+            entries.push(Entry::Heading("Can use this server"));
+            let members = self.config.members().unwrap_or_default();
+            if members.is_empty() {
+                entries.push(Entry::Empty("Nobody yet. They ask you first."));
+            }
+            let entry = |Member { id, name, .. }| Entry::Member(id, name);
+            entries.extend(members.into_iter().map(entry));
+        }
+        entries
+    }
+
+    /// The server in the middle with everything registered there around it, or
+    /// this device and the ones it knows.
+    fn list_nodes(&self) -> Vec<Node> {
+        let saved = self.config.devices().unwrap_or_default();
+        let peers = self.network.peers();
+        let connected = matches!(self.server, client::Status::Connected(_));
+        let me = Node {
+            id: Some(self.config.id),
+            name: self.config.name.clone(),
+            detail: "this device".into(),
+            online: true,
+            kind: NodeKind::Me,
+            nearby: false,
+            linked: connected,
+            saved: false,
+        };
+        let other = |id: DeviceId, name: &str, linked: bool, online: bool| {
+            let nearby = peers.iter().any(|peer| peer.id == id);
+            let internet = self.network.internet.is_on() && self.reachable.contains(&id);
+            let waiting = self.pending.iter().filter(|pending| pending.to == id).count();
+            let detail = match (waiting, nearby, online, internet) {
+                (1.., ..) => format!("{waiting} pending…"),
+                (0, true, ..) => "same network".into(),
+                (0, _, true, _) => "online".into(),
+                (0, _, _, true) => "internet".into(),
+                _ => "offline".into(),
+            };
+            let online = nearby || online || internet;
+            let kind = NodeKind::Other;
+            let saved = saved.iter().any(|device| device.id == id);
+            Node { id: Some(id), name: name.into(), detail, online, kind, nearby, linked, saved }
+        };
+
+        if !self.network.server.is_on() {
+            let devices = saved.iter().map(|device| other(device.id, &device.name, true, false));
+            return std::iter::once(me).chain(devices).collect();
+        }
+        let mine = self.config.role == Role::Server;
+        let middle = if mine {
+            Node { detail: "this device, the server".into(), kind: NodeKind::Server, ..me.clone() }
+        } else {
+            let address = self.config.server.as_ref();
+            let id = address.and_then(|server| server.id);
+            Node {
+                id,
+                name: match &self.server {
+                    client::Status::Connected(name) => name.clone(),
+                    _ => address.map(|server| server.address.clone()).unwrap_or_default(),
+                },
+                detail: if connected { "server" } else { "server, not connected" }.into(),
+                online: connected,
+                kind: NodeKind::Server,
+                nearby: id.is_some_and(|id| peers.iter().any(|peer| peer.id == id)),
+                linked: false,
+                saved: id.is_some_and(|id| saved.iter().any(|device| device.id == id)),
+            }
+        };
+        let mut nodes = vec![middle];
+        if !mine {
+            nodes.push(me);
+        }
+        let members = self.view.members.iter().map(|m| other(m.id, &m.name, true, m.online));
+        let known = saved.iter().map(|device| other(device.id, &device.name, false, false));
+        for node in members.chain(known) {
+            if !nodes.iter().any(|existing| existing.id == node.id) {
+                nodes.push(node);
+            }
+        }
+        if nodes.len() > 8 {
+            // There may not be room for all of them.
+            nodes[1..].sort_by_key(|node| !node.online);
+        }
+        nodes
     }
 
     /// Selects a saved device.
@@ -345,6 +558,7 @@ impl App {
             total: 0,
             started: None,
             waiting: false,
+            posting: false,
         });
     }
 
@@ -366,7 +580,7 @@ impl App {
         if id == self.config.id {
             return Err("That is this device's own ID".into());
         }
-        self.adding = false;
+        self.editing = None;
         self.ask(Device { id, address, name: id.to_string() }, true);
         Ok(())
     }
@@ -474,30 +688,98 @@ impl App {
         self.refresh();
     }
 
-    /// Answers the question on screen, and others from the same device.
+    /// Answers the question on screen, and the same one from the same device.
     pub fn answer(&mut self, yes: bool) {
         let Some(question) = self.questions.front() else { return };
-        let id = question.id;
+        let (id, wants) = (question.id, question.wants);
         if yes {
-            let text = format!("{} can now send you files", question.name);
+            let what = match wants {
+                Wants::Send => "can now send you files",
+                Wants::Server => "can now use this server",
+            };
+            let text = format!("{} {what}", question.name);
             self.say(text);
         }
         self.questions.retain(|question| {
-            if question.id == id {
+            let same = question.id == id && question.wants == wants;
+            if same {
                 let _ = question.answer.send(yes);
             }
-            question.id != id
+            !same
         });
     }
 
-    /// Takes back the permission to send files here.
-    pub fn disallow(&mut self, index: usize) {
-        let Some((id, name)) = self.allowed.get(index).cloned() else { return };
-        match self.config.disallow(id) {
-            Ok(()) => self.say(format!("{name} has to ask again")),
+    /// Takes back a permission.
+    pub fn remove_entry(&mut self, index: usize) {
+        let (result, text) = match self.entries.get(index) {
+            Some(Entry::Allowed(id, name)) => {
+                (self.config.disallow(*id), format!("{name} has to ask again"))
+            }
+            Some(Entry::Member(id, name)) => {
+                (unregister(&self.config, *id), format!("{name} can't use this server anymore"))
+            }
+            _ => return,
+        };
+        match result {
+            Ok(()) => self.say(text),
             Err(e) => self.warn(e.to_string()),
         }
         self.refresh();
+    }
+
+    pub fn set_role(&mut self, role: Role) {
+        let role = if role == Role::Server { "server" } else { "client" };
+        if let Err(e) = self.config.set("role", role) {
+            self.warn(e.to_string());
+        }
+        self.first_entry = 0;
+        self.refresh();
+    }
+
+    /// Uses the server at the address that was typed in. None if it's empty.
+    pub fn set_server(&mut self, address: &str) -> Result<()> {
+        let before = self.config.server.clone();
+        self.config.set("server", address.trim())?;
+        self.editing = None;
+        self.notice = None;
+        if before.is_some() && before == self.config.server {
+            self.network.server.retry();
+        }
+        self.refresh();
+        Ok(())
+    }
+
+    /// Takes files back that are still waiting on the server.
+    pub fn take_back(&mut self, letter: LetterId) {
+        let Some(pending) = self.pending.iter().find(|p| p.letter == letter) else { return };
+        let (what, network) = (pending.what.clone(), self.network.clone());
+        let messages = self.messages.clone();
+        std::thread::spawn(move || {
+            let result = network.server.forget(letter);
+            post(&messages, Message::TookBack { what, result });
+        });
+    }
+
+    /// Goes to a device in the picture of the network, or adds it.
+    pub fn open_node(&mut self, index: usize) {
+        let Some(node) = self.nodes.get(index).cloned() else { return };
+        let Some(id) = node.id else { return };
+        self.page = Page::Devices;
+        if !node.saved {
+            return self.ask(Device { id, address: None, name: node.name }, false);
+        }
+        let saved = |row: &Row| matches!(row, Row::Saved { device, .. } if device.id == id);
+        if let Some(row) = self.rows.iter().position(saved) {
+            self.select(row);
+            self.first_row = self.first_row.min(row);
+        }
+    }
+
+    fn name_of(&self, id: DeviceId) -> String {
+        let saved = self.config.devices().unwrap_or_default();
+        let saved = saved.into_iter().find(|device| device.id == id).map(|device| device.name);
+        let seen = || self.view.members.iter().find(|m| m.id == id).map(|m| m.name.clone());
+        saved.or_else(seen).unwrap_or_else(|| id.to_string())
     }
 
     pub fn set_folder(&mut self, folder: &Path) {
@@ -525,6 +807,19 @@ impl App {
                 if let Some(sending) = &mut self.sending {
                     sending.waiting = true;
                 }
+            }
+            Message::Posting => {
+                if let Some(sending) = &mut self.sending {
+                    sending.posting = true;
+                }
+            }
+            Message::TookBack { what, result } => {
+                match result {
+                    Ok(()) => self.say(format!("Took back {what}")),
+                    Err(e) => self.warn(format!("Can't take it back: {e}")),
+                }
+                self.outcome = None;
+                self.refresh();
             }
             Message::Sending { file, done, total } => {
                 if let Some(sending) = &mut self.sending {
@@ -562,7 +857,19 @@ impl App {
                     detail += &format!(". {skipped} couldn't be read");
                     OutcomeKind::Failed
                 };
-                self.outcome = Some(Outcome { title: format!("Sent to {device}"), detail, kind });
+                self.outcome = Some(if sent.pending && kind == OutcomeKind::Sent {
+                    Outcome {
+                        title: "Pending…".into(),
+                        detail: format!(
+                            "{device} is offline. Your server keeps it until that changes."
+                        ),
+                        kind: OutcomeKind::Pending,
+                    }
+                } else {
+                    let did = if sent.pending { "Pending for" } else { "Sent to" };
+                    Outcome { title: format!("{did} {device}"), detail, kind }
+                });
+                self.refresh();
             }
             Err(e) if e.to_string() == send::CANCELLED => {
                 self.outcome = Some(Outcome {
@@ -581,9 +888,9 @@ impl App {
 
     fn incoming(&mut self, transfer: u64, event: Event) {
         match event {
-            Event::Asked { id, name, answer } => {
-                self.questions.push_back(Question { transfer, id, name, answer });
-                self.settings_open = false;
+            Event::Asked { id, name, wants, answer } => {
+                self.questions.push_back(Question { transfer, id, name, wants, answer });
+                self.page = Page::Devices;
             }
             Event::Withdrawn => self.questions.retain(|q| q.transfer != transfer),
             Event::Started { from, total, .. } => {
@@ -607,6 +914,17 @@ impl App {
             Event::Failed { reason } => {
                 let from = self.incoming.remove(&transfer).map(|i| i.from).unwrap_or_default();
                 self.warn(format!("From {from}: {reason}"));
+            }
+            Event::Settled { pending, delivered } => {
+                let name = self.name_of(pending.to);
+                let what = &pending.what;
+                match delivered {
+                    true => self.say(format!("{name} received {what}")),
+                    false => self.warn(format!("{name} refused {what}")),
+                }
+                // It says "Pending…".
+                self.outcome.take_if(|outcome| outcome.kind == OutcomeKind::Pending);
+                self.refresh();
             }
         }
     }
@@ -653,6 +971,7 @@ pub fn watch(
         std::thread::sleep(Duration::from_secs(2));
         let mut away: Vec<_> =
             config.devices().unwrap_or_default().into_iter().map(|device| device.id).collect();
+        // A server tells who is online by itself.
         away.retain(|id| network.internet.is_on() && network.addresses(*id).is_empty());
         if recheck.swap(false, Ordering::Relaxed)
             || last.as_ref().is_none_or(|(ids, at)| *ids != away || at.elapsed() > INTERVAL)
@@ -684,6 +1003,7 @@ pub fn work(
                 &cancel,
                 |status| match status {
                     Status::Waiting => post(&messages, Message::Waiting),
+                    Status::Posting => post(&messages, Message::Posting),
                     Status::Sending { done, total, file } => {
                         if throttle.ready() {
                             post(

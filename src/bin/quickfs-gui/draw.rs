@@ -181,16 +181,63 @@ pub fn button(label: &str, area: &Area, strong: bool, theme: &Theme) {
     centered(label, if strong { BOLD } else { TEXT }, 13, ink, area, baseline(area, 13));
 }
 
+/// Two choices next to each other, one of which is active.
+pub fn choice(labels: [&str; 2], areas: &[Area; 2], active: usize, theme: &Theme) {
+    let whole = Area { w: areas[0].w + areas[1].w, ..areas[0] };
+    rounded(whole, theme.line, 8);
+    rounded(whole.inset(1), theme.surface, 7);
+    rounded(areas[active], theme.ink, 8);
+    for (n, area) in areas.iter().enumerate() {
+        let (font, ink) = if n == active { (BOLD, theme.back) } else { (TEXT, theme.ink) };
+        centered(labels[n], font, 13, ink, area, baseline(area, 13));
+    }
+}
+
+/// A connection between two devices.
+pub fn link(from: (i32, i32), to: (i32, i32), active: bool, theme: &Theme) {
+    let (color, style, width) = match active {
+        true => (theme.good, draw::LineStyle::Solid, 2),
+        false => (theme.muted, draw::LineStyle::Dash, 1),
+    };
+    draw::set_draw_color(color);
+    draw::set_line_style(style, width);
+    draw::draw_line(from.0, from.1, to.0, to.1);
+    draw::set_line_style(draw::LineStyle::Solid, 0);
+}
+
+pub fn disc((x, y): (i32, i32), radius: i32, color: Color) {
+    draw::draw_circle_fill(x - radius, y - radius, 2 * radius, color);
+}
+
 pub fn gear(color: Color, size: i32) -> Option<SvgImage> {
-    let (r, g, b) = color.to_rgb();
     let teeth: String = (0..8)
         .map(|n| {
             format!(r#"<path d="M10.2 1h3.6l.6 4h-4.8z" transform="rotate({} 12 12)"/>"#, n * 45)
         })
         .collect();
-    let svg = format!(
-        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><g fill="#{r:02x}{g:02x}{b:02x}">{teeth}</g><circle cx="12" cy="12" r="5.8" fill="none" stroke="#{r:02x}{g:02x}{b:02x}" stroke-width="3.6"/></svg>"##
-    );
+    icon(
+        color,
+        size,
+        &format!(
+            r##"<g fill="#COLOR">{teeth}</g><circle cx="12" cy="12" r="5.8" fill="none" stroke="#COLOR" stroke-width="3.6"/>"##
+        ),
+    )
+}
+
+/// Three connected devices.
+pub fn graph(color: Color, size: i32) -> Option<SvgImage> {
+    icon(
+        color,
+        size,
+        r##"<path d="M12 5L5 18.5H19Z" fill="none" stroke="#COLOR" stroke-width="2"/><g fill="#COLOR"><circle cx="12" cy="5" r="3.6"/><circle cx="4.6" cy="18.6" r="3.6"/><circle cx="19.4" cy="18.6" r="3.6"/></g>"##,
+    )
+}
+
+fn icon(color: Color, size: i32, shapes: &str) -> Option<SvgImage> {
+    let (r, g, b) = color.to_rgb();
+    let shapes = shapes.replace("COLOR", &format!("{r:02x}{g:02x}{b:02x}"));
+    let svg =
+        format!(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">{shapes}</svg>"#);
     let mut image = SvgImage::from_data(&svg).ok()?;
     image.scale(size, size, true, true);
     Some(image)
