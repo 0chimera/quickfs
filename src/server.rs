@@ -5,7 +5,7 @@
 //! if it was a cable, and letters are encrypted for the device they are for.
 
 use crate::Result;
-use crate::config::{Config, Member};
+use crate::config::{Config, Member, Role};
 use crate::id::DeviceId;
 use crate::letters::{LetterId, Letters, State};
 use crate::receive::{Answer, Event, Gate, REPORT_BYTES, REPORT_INTERVAL, Wants};
@@ -248,6 +248,9 @@ impl Server {
             let id = channel.peer;
             if id != self.config.id && !self.config.members()?.iter().any(|m| m.id == id) {
                 return Err("It isn't registered anymore".into());
+            }
+            if self.config.latest().role != Role::Server {
+                return Err("This isn't a server anymore".into());
             }
         }
     }

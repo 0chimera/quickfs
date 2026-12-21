@@ -222,18 +222,18 @@ fn serve(world: &World) -> Program {
 #[test]
 fn files_wait_for_offline_devices() {
     let world = World::new("pending");
-    let (one, two) = (world.device("One"), world.device("Two"));
-    two.allow(one.id, "One").unwrap();
+    let (one, two) = (world.device("Device One"), world.device("Two"));
+    two.allow(one.id, "Device One").unwrap();
     let server = serve(&world);
 
     let mut content = noise(5 << 20);
     let secret = b"nobody else can read this";
     content.extend(secret);
-    let sent = send(&one, &two, &world.file("a.bin", &content)).unwrap();
+    let sent = send(&one, &two, &world.file("video.bin", &content)).unwrap();
     assert!(sent.pending);
     assert_eq!((sent.files, sent.bytes), (1, content.len() as u64));
     let pending = one.pending().unwrap();
-    assert_eq!((pending.len(), pending[0].what.as_str()), (1, "a.bin"));
+    assert_eq!((pending.len(), pending[0].what.as_str()), (1, "video.bin"));
     assert_eq!(pending[0].to, two.id);
 
     // It's all there, but the server can't make sense of it.
@@ -241,8 +241,10 @@ fn files_wait_for_offline_devices() {
     let letter = fs::read_dir(&world.server.letters).unwrap().next().unwrap().unwrap().path();
     let letter = fs::read(letter).unwrap();
     assert!(letter.len() > content.len());
-    for readable in [&secret[..], b"a.bin", b"One"] {
-        assert!(!letter.windows(readable.len()).any(|part| part == readable));
+    let contains = |text: &[u8]| letter.windows(text.len()).any(|part| part == text);
+    // Anything shorter would show up by chance.
+    for readable in [&secret[..], b"video.bin", b"Device One"] {
+        assert!(!contains(readable));
     }
 
     // Nothing gets lost when the server restarts.
@@ -375,6 +377,10 @@ fn a_yes_registers_a_device() {
     assert_eq!(one.network.server.status(), Status::Connected("Server".into()));
     // Being registered doesn't mean being allowed to send files.
     assert!(!world.server.is_allowed(one.config.id));
+
+    // Everyone notices when it stops being a server.
+    world.server.clone().set("role", "client").unwrap();
+    wait("leaving", || !matches!(one.network.server.status(), Status::Connected(_)));
 }
 
 #[test]
