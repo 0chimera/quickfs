@@ -14,7 +14,7 @@ There is also a command line version that does the same.
 - **No account, no cloud.** Files go straight to the other device and aren't stored
   anywhere in between.
 - **Encrypted**, end to end. A new device has to ask before it can send you anything.
-- **Light.** Native programs of a few megabytes, with no browser inside.
+- **Light.** Native programs of around 10 megabytes, with no browser inside.
 
 ## Get it
 
