@@ -18,6 +18,8 @@ pub struct Config {
     pub port: u16,
     /// Where received files land.
     pub downloads: PathBuf,
+    /// Whether devices on other networks can be reached, and reach this one.
+    pub internet: bool,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -49,6 +51,7 @@ impl Config {
             downloads: dirs::download_dir()
                 .or_else(|| dirs::home_dir().map(|home| home.join("Downloads")))
                 .unwrap_or_else(|| PathBuf::from(".")),
+            internet: true,
             folder,
         };
         config.load_settings()?;
@@ -64,13 +67,13 @@ impl Config {
         Ok(())
     }
 
-    /// Where received files go right now, even if that was changed by another
-    /// QuickFS program since this one started.
-    pub fn current_downloads(&self) -> PathBuf {
+    /// The same, with settings that another QuickFS program changed since this
+    /// one started.
+    pub fn latest(&self) -> Self {
         let mut latest = self.clone();
         match latest.load_settings() {
-            Ok(()) => latest.downloads,
-            Err(_) => self.downloads.clone(),
+            Ok(()) => latest,
+            Err(_) => self.clone(),
         }
     }
 
@@ -84,12 +87,19 @@ impl Config {
                 }
             }
             "folder" if !value.is_empty() => self.downloads = PathBuf::from(value),
+            "internet" => {
+                self.internet = match value {
+                    "on" => true,
+                    "off" => false,
+                    _ => return Err("internet can be on or off".into()),
+                }
+            }
             _ => return Err(format!("Unknown setting: {key}={value}").into()),
         }
         Ok(())
     }
 
-    /// Changes and saves a setting: `name`, `port` or `folder`.
+    /// Changes and saves a setting: `name`, `port`, `folder` or `internet`.
     pub fn set(&mut self, key: &str, value: &str) -> Result<()> {
         if value.contains('\n') {
             return Err("Settings can't contain line breaks".into());
@@ -310,8 +320,12 @@ mod tests {
         assert!(!config.is_allowed(device.id));
 
         config.set("folder", "/somewhere/else").unwrap();
-        assert_eq!(again.current_downloads(), Path::new("/somewhere/else"));
+        assert_eq!(again.latest().downloads, Path::new("/somewhere/else"));
         assert_ne!(again.downloads, Path::new("/somewhere/else"));
+        assert!(again.latest().internet);
+        config.set("internet", "off").unwrap();
+        assert!(!again.latest().internet);
+        assert!(config.set("internet", "maybe").is_err());
 
         again.remove_device(device.id).unwrap();
         assert!(again.find_device("laptop").is_err());

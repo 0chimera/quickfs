@@ -25,6 +25,8 @@ devices on the network. Anyone can announce any name, so show it but don't trust
 
 The default TCP port is 47820. Devices listen on IPv4.
 
+Devices on other networks are found [by their ID alone](#over-the-internet).
+
 On iOS this works with `NWBrowser` (use `bonjourWithTXTRecord` to get the names) and
 `NWListener`, and needs no multicast entitlement. List `_quickfs._tcp` under
 `NSBonjourServices` in the app's `Info.plist`.
@@ -46,6 +48,37 @@ followed by that many bytes. The payloads of the three handshake messages are:
 After message 2 the sender **must** check that the receiver's public key hashes to
 the ID it wanted, and hang up if not. The receiver works out the sender's ID from its
 public key in the same way.
+
+## Over the internet
+
+Devices that aren't on the same network connect with [iroh](https://www.iroh.computer) 1.x,
+which finds a way through routers and falls back to a relay. It has bindings for Swift and
+Kotlin. Use its default (n0) lookup servers and relays, and the ALPN `quickfs/2`.
+
+The secret key of a device's iroh endpoint is
+
+    SHA-256("quickfs/2 internet " ‖ ID)
+
+with the 12 characters of the ID and no dashes. A sender works out the receiver's public
+key, its iroh endpoint ID, in the same way and connects to that. Only the program that
+accepts files may use this key. One that just sends should use a random key, because
+relays only serve one endpoint per key.
+
+Since the ID isn't secret, neither is this key. It says where to find a device and proves
+nothing: someone who knows an ID can stand in the way of a connection, but can't pass for
+the device or read anything. That is what the handshake above is for, and it's just as
+necessary here. The sender opens one bidirectional stream and both sides use it exactly
+like the TCP connection, with two differences:
+
+- During a transfer the receiver sends `P` with the number of bytes of `D` it got so far,
+  whenever it got another 128 KiB or the last `P` was 200 ms ago. The sender needs this to
+  show how far it really is, and to keep no more on the way than arrives in a few seconds.
+  It must allow for at least 256 KiB, or both sides would wait for each other.
+- To call off a transfer the sender closes the iroh connection with the error code 1,
+  because an `X` would have to wait behind all that data.
+
+Connections that are closed without opening a stream are how devices check whether another
+one is online.
 
 ## Permission
 
@@ -75,13 +108,15 @@ Each decrypted message is one byte for its kind, then a body of up to 65,518 byt
 | `E` end | sender | empty |
 | `Y` yes | receiver | empty |
 | `N` no | receiver | empty |
+| `P` progress | receiver | `u64` bytes of data received so far. [Over the internet](#over-the-internet) only |
 | `S` saved | receiver | empty |
 | `X` abort | either | the reason, to show to the user |
 
 Once its offer is accepted, the sender sends an `F` for each file, followed by exactly as
 many bytes of `D` as it announced, and an `E` at the end. The receiver answers `S` once
 everything is on disk.
-Before that it only speaks to abort, so a sender should look out for `X` now and then.
+Before that it only speaks to report progress over the internet, or to abort, so a sender
+should look out for `X` now and then.
 
 Flags: `1` the file is executable, `2` this is a folder (size 0, no data).
 

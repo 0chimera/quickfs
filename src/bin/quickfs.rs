@@ -15,7 +15,7 @@ use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 const HELP: &str = "\
-QuickFS sends files of any size straight to another device on your network.
+QuickFS sends files of any size straight to another device.
 
   quickfs list                     Show saved devices and the ones nearby
   quickfs add <device> [name]      Save a device and ask it for permission
@@ -25,11 +25,12 @@ QuickFS sends files of any size straight to another device on your network.
   quickfs receive                  Accept files until you press Ctrl+C
   quickfs allow <device>           Let a device send files here without asking
   quickfs disallow <device>        Take that back
-  quickfs set <setting> <value>    Change name, folder (for received files) or port
+  quickfs set <setting> <value>    Change name, folder (for received files), port
+                                   or internet (on or off)
   quickfs id                       Show this device's ID
 
-<device> is a name or an ID. If a device can't be found on its own, for example
-over a VPN, add its address to the ID: quickfs add <ID>@192.168.1.20
+<device> is a name or an ID. Devices on this network go by either. To add one that
+is somewhere else, use its ID.
 
 For the window, run quickfs-gui.";
 
@@ -99,7 +100,7 @@ fn run(args: &[std::ffi::OsString]) -> Result<ExitCode> {
 
 fn add(target: &str, name: &str) -> Result<()> {
     let config = Config::open()?;
-    let network = Network::join();
+    let network = Network::join(config.internet);
     let (id, address, found) = match parse_target(target) {
         Ok((id, address)) => (id, address, None),
         Err(_) => {
@@ -168,15 +169,17 @@ fn identify(config: &Config, device: &str) -> Result<(DeviceId, String)> {
     if let Ok(id) = device.parse::<DeviceId>() {
         return Ok((id, id.to_string()));
     }
-    let peer = nearby(&Network::join(), config, device)?;
+    let peer = nearby(&Network::join(config.internet), config, device)?;
     Ok((peer.id, peer.name))
 }
 
 fn list() -> Result<()> {
     let config = Config::open()?;
-    let network = Network::join();
+    let network = Network::join(config.internet);
     std::thread::sleep(Duration::from_millis(1500));
     let saved = config.devices()?;
+    let away = saved.iter().map(|d| d.id).filter(|id| network.addresses(*id).is_empty());
+    let reachable = network.internet.reachable(away);
     let mut peers = network.peers();
     peers.retain(|peer| peer.id != config.id && !saved.iter().any(|d| d.id == peer.id));
     let allowed = config.allowed()?;
@@ -184,6 +187,7 @@ fn list() -> Result<()> {
     let saved = saved.into_iter().map(|device| {
         let state = match (&device.address, network.addresses(device.id).is_empty()) {
             (_, false) => "online".to_string(),
+            _ if reachable.contains(&device.id) => "online, over the internet".to_string(),
             (Some(address), true) => format!("at {address}"),
             (None, true) => "offline".to_string(),
         };
@@ -211,17 +215,17 @@ fn print_section(title: &str, rows: Vec<(String, DeviceId, String)>) {
 fn send_files(device: &str, paths: &[PathBuf]) -> Result<ExitCode> {
     let config = Config::open()?;
     let device = config.find_device(device)?;
+    let network = Network::join(config.internet);
     let mut line = StatusLine::new();
     let cancel = AtomicBool::new(false);
     let mut started = None;
-    let result =
-        send::send(&config, &Network::join(), &device, paths, &cancel, |status| match status {
-            Status::Waiting => line.say(&format!("Waiting for a yes on {}", device.name)),
-            Status::Sending { done, total, file } => {
-                started.get_or_insert_with(Instant::now);
-                line.progress(done, total, file);
-            }
-        });
+    let result = send::send(&config, &network, &device, paths, &cancel, |status| match status {
+        Status::Waiting => line.say(&format!("Waiting for a yes on {}", device.name)),
+        Status::Sending { done, total, file } => {
+            started.get_or_insert_with(Instant::now);
+            line.progress(done, total, file);
+        }
+    });
     line.clear();
     let sent = result?;
 
@@ -244,18 +248,19 @@ fn receive_files(config: Config) -> Result<()> {
     std::fs::create_dir_all(&config.downloads)
         .map_err(|e| format!("Can't use {}: {e}", config.downloads.display()))?;
     let (id, name, folder) = (config.id, config.name.clone(), config.downloads.clone());
-    let network = Network::join();
+    let network = Network::join(config.internet);
     let console = Arc::new(Console::new());
     let handler = {
         let console = console.clone();
         move |transfer, event| console.handle(transfer, event)
     };
-    receive::start(config, &network, Arc::new(handler))?;
+    receive::start(config.clone(), &network, Arc::new(handler))?;
     println!("Ready to receive into {}", folder.display());
     println!("Other devices see this one as {name}, ID {id}");
-    console.answer_questions();
+    std::thread::spawn(move || console.answer_questions());
     loop {
-        std::thread::park();
+        std::thread::sleep(Duration::from_secs(2));
+        network.internet.switch(config.latest().internet);
     }
 }
 

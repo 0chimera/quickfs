@@ -10,7 +10,7 @@ use quickfs::receive::Event;
 use quickfs::send::{self, Sent, Status};
 use quickfs::{Result, human_bytes};
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -40,6 +40,8 @@ pub enum Message {
         typed_in: bool,
         reply: Reply,
     },
+    /// Saved devices that are elsewhere, but online.
+    Reachable(HashSet<DeviceId>),
 }
 
 /// How asking a device for permission ended.
@@ -109,12 +111,20 @@ pub struct Notice {
     pub action: Option<(&'static str, Action)>,
 }
 
+/// How a saved device can be reached.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Reach {
+    Offline,
+    Nearby,
+    Internet,
+}
+
 #[derive(Clone, PartialEq)]
 pub enum Row {
     Saved {
         device: Device,
         label: String,
-        online: bool,
+        reach: Reach,
     },
     /// Separates saved devices from the ones below it.
     Heading,
@@ -134,9 +144,12 @@ pub struct Incoming {
 pub struct App {
     pub config: Config,
     network: Arc<Network>,
+    reachable: HashSet<DeviceId>,
     messages: Sender<Message>,
     jobs: Sender<Job>,
     pub cancel: Arc<AtomicBool>,
+    /// Tells [`watch`] that a device may have come or gone.
+    recheck: Arc<AtomicBool>,
     pub theme: Theme,
     pub gear: RefCell<Option<SvgImage>>,
 
@@ -171,15 +184,18 @@ impl App {
         messages: Sender<Message>,
         jobs: Sender<Job>,
         cancel: Arc<AtomicBool>,
+        recheck: Arc<AtomicBool>,
     ) -> Self {
         let theme = Theme::system();
         let mut app = Self {
             gear: RefCell::new(crate::draw::gear(theme.muted, 18)),
             config,
             network,
+            reachable: HashSet::new(),
             messages,
             jobs,
             cancel,
+            recheck,
             theme,
             rows: Vec::new(),
             selected: None,
@@ -219,15 +235,19 @@ impl App {
     pub fn refresh(&mut self) -> bool {
         let rows = self.list_devices();
         let allowed = self.config.allowed().unwrap_or_default();
-        let downloads = self.config.current_downloads();
-        let changed =
-            rows != self.rows || allowed != self.allowed || downloads != self.config.downloads;
+        let latest = self.config.latest();
+        let changed = rows != self.rows
+            || allowed != self.allowed
+            || latest.downloads != self.config.downloads
+            || latest.internet != self.config.internet;
         if rows.len() != self.rows.len() {
             self.hovered = None;
         }
         self.rows = rows;
         self.allowed = allowed;
-        self.config.downloads = downloads;
+        self.config.downloads = latest.downloads;
+        self.config.internet = latest.internet;
+        self.network.internet.switch(latest.internet);
         self.first_row = self.first_row.min(self.rows.len().saturating_sub(1));
         self.first_allowed = self.first_allowed.min(self.allowed.len().saturating_sub(1));
         if self.device().is_none() {
@@ -242,7 +262,15 @@ impl App {
     fn list_devices(&self) -> Vec<Row> {
         let saved = self.config.devices().unwrap_or_default();
         let peers = self.network.peers();
-        let online = |id| peers.iter().any(|peer| peer.id == id);
+        let reach = |id| {
+            if peers.iter().any(|peer| peer.id == id) {
+                Reach::Nearby
+            } else if self.config.internet && self.reachable.contains(&id) {
+                Reach::Internet
+            } else {
+                Reach::Offline
+            }
+        };
         let nearby: Vec<_> = peers
             .iter()
             .filter(|peer| peer.id != self.config.id && !saved.iter().any(|d| d.id == peer.id))
@@ -260,7 +288,7 @@ impl App {
             .iter()
             .map(|device| Row::Saved {
                 label: label(&device.name, device.id),
-                online: online(device.id),
+                reach: reach(device.id),
                 device: device.clone(),
             })
             .collect();
@@ -384,6 +412,7 @@ impl App {
         let name = device.name.clone();
         let save = match reply {
             Reply::Yes => {
+                self.reachable.insert(device.id);
                 self.say(format!("Added {name}"));
                 true
             }
@@ -482,6 +511,14 @@ impl App {
         }
     }
 
+    pub fn toggle_internet(&mut self) {
+        let on = !self.config.internet;
+        if let Err(e) = self.config.set("internet", if on { "on" } else { "off" }) {
+            self.warn(e.to_string());
+        }
+        self.refresh();
+    }
+
     pub fn receive(&mut self, message: Message) {
         match message {
             Message::Waiting => {
@@ -506,6 +543,10 @@ impl App {
                 }
             }
             Message::Answered { device, typed_in, reply } => self.answered(device, typed_in, reply),
+            Message::Reachable(devices) => {
+                self.reachable = devices;
+                self.refresh();
+            }
             Message::Incoming(transfer, event) => self.incoming(transfer, event),
         }
     }
@@ -530,7 +571,10 @@ impl App {
                     kind: OutcomeKind::Cancelled,
                 });
             }
-            Err(e) => self.fail("Not sent", e.to_string()),
+            Err(e) => {
+                self.fail("Not sent", e.to_string());
+                self.recheck.store(true, Ordering::Relaxed);
+            }
         }
         self.next_job();
     }
@@ -592,6 +636,31 @@ impl Throttle {
             self.0 = Some(Instant::now());
         }
         ready
+    }
+}
+
+/// Keeps checking which saved devices are online somewhere else.
+pub fn watch(
+    config: Config,
+    network: Arc<Network>,
+    recheck: Arc<AtomicBool>,
+    messages: Sender<Message>,
+) {
+    const INTERVAL: Duration = Duration::from_secs(60);
+    let mut last: Option<(Vec<DeviceId>, Instant)> = None;
+    loop {
+        // Gives devices on this network the time to show up first.
+        std::thread::sleep(Duration::from_secs(2));
+        let mut away: Vec<_> =
+            config.devices().unwrap_or_default().into_iter().map(|device| device.id).collect();
+        away.retain(|id| network.internet.is_on() && network.addresses(*id).is_empty());
+        if recheck.swap(false, Ordering::Relaxed)
+            || last.as_ref().is_none_or(|(ids, at)| *ids != away || at.elapsed() > INTERVAL)
+        {
+            let reachable = network.internet.reachable(away.iter().copied());
+            last = Some((away, Instant::now()));
+            post(&messages, Message::Reachable(reachable));
+        }
     }
 }
 

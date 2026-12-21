@@ -1,7 +1,7 @@
 //! Where things are in the window, and what they look like.
 
 use crate::draw::*;
-use crate::state::{App, OutcomeKind, Question, Row, Sending};
+use crate::state::{App, OutcomeKind, Question, Reach, Row, Sending};
 use fltk::draw;
 use fltk::prelude::*;
 use quickfs::human_bytes;
@@ -32,6 +32,7 @@ pub enum Hit {
     No,
     Notice,
     Folder,
+    Internet,
     Disallow(usize),
 }
 
@@ -47,6 +48,7 @@ pub struct Layout {
     buttons: [Area; 2],
     footer: Area,
     folder: Area,
+    internet: Area,
     /// Visible devices on the settings page.
     pub allowed: Vec<Area>,
 }
@@ -63,7 +65,7 @@ impl App {
         let button = |x, w| Area { x, y: drop.y + drop.h - 42, w, h: 28 };
         let middle = drop.x + drop.w / 2;
 
-        let allowed_top = HEADER + 98;
+        let allowed_top = HEADER + 156;
         let room = ((h - FOOTER - allowed_top) / ROW).max(1) as usize;
         let allowed = (self.allowed.len() - self.first_allowed).min(room);
         Layout {
@@ -76,6 +78,7 @@ impl App {
             buttons: [button(middle - 100, 94), button(middle + 6, 94)],
             footer: Area { x: MARGIN, y: h - FOOTER, w: inner, h: FOOTER },
             folder: Area { x: MARGIN, y: HEADER + 24, w: inner, h: 42 },
+            internet: Area { x: MARGIN, y: HEADER + 78, w: inner, h: 42 },
             allowed: (0..allowed)
                 .map(|n| Area { x: MARGIN, y: allowed_top + n as i32 * ROW, w: inner, h: ROW })
                 .collect(),
@@ -100,6 +103,9 @@ impl App {
         if self.settings_open {
             if layout.folder.holds(point) {
                 return Hit::Folder;
+            }
+            if layout.internet.holds(point) {
+                return Hit::Internet;
             }
             return match row_at(&layout.allowed) {
                 Some(n) if at_the_end(&layout.allowed[n], 70) => {
@@ -194,7 +200,14 @@ impl App {
         let path = fit(&self.short_folder(), TEXT, 14, folder.w - 36 - button);
         text(&path, TEXT, 14, theme.ink, folder.x + 12, y);
 
-        let top = folder.y + folder.h + 26;
+        let internet = layout.internet;
+        let on = self.config.internet;
+        text("Reach devices anywhere", TEXT, 14, theme.ink, internet.x, internet.y + 16);
+        let line = "Uses the internet. Off keeps to this network";
+        text(line, TEXT, 12, theme.muted, internet.x, internet.y + 34);
+        switch(internet.x + internet.w - 38, internet.y + 3, on, theme);
+
+        let top = internet.y + internet.h + 30;
         text("Can send files here", TEXT, 13, theme.muted, folder.x, top);
         for (n, row) in layout.allowed.iter().enumerate() {
             let (_, name) = &self.allowed[self.first_allowed + n];
@@ -238,7 +251,7 @@ impl App {
                 let name = fit(label, TEXT, 14, right - button - 12 - left);
                 text(&name, TEXT, 14, theme.ink, left, y);
             }
-            Row::Saved { device, label, online } => {
+            Row::Saved { device, label, reach } => {
                 let selected = Some(device.id) == self.selected;
                 let (ink, back) = match (selected, hovered) {
                     (true, _) => (theme.back, theme.ink),
@@ -250,7 +263,8 @@ impl App {
                 }
                 // Filled when online, a ring when not.
                 let middle = box_.y + box_.h / 2;
-                let dot = if *online { theme.good } else { theme.muted };
+                let online = *reach != Reach::Offline;
+                let dot = if online { theme.good } else { theme.muted };
                 draw::draw_circle_fill(row.x + 11, middle - 4, 9, dot);
                 if !online {
                     draw::draw_circle_fill(row.x + 13, middle - 2, 5, back);
@@ -262,6 +276,9 @@ impl App {
                     draw::draw_line(end - 8, middle - 4, end, middle + 4);
                     draw::draw_line(end - 8, middle + 4, end, middle - 4);
                     end -= 18;
+                } else if *reach == Reach::Internet {
+                    let color = if selected { theme.line } else { theme.muted };
+                    end -= text_right("internet", TEXT, 12, color, end, y) + 12;
                 }
                 text(&fit(label, TEXT, 14, end - left), TEXT, 14, ink, left, y);
             }
@@ -310,7 +327,7 @@ impl App {
             let detail = "Choose one from the list above. It'll be asked for permission.";
             self.paint_message("Add a device", theme.ink, detail, &area, false);
         } else {
-            let detail = "Open QuickFS on another device on this network and it shows up here";
+            let detail = "Open QuickFS on another device on this network, or add one by its ID";
             self.paint_message("Looking for devices", theme.ink, detail, &area, false);
         }
     }
@@ -360,8 +377,7 @@ impl App {
             let title = format!("Waiting for {name}");
             self.paint_message(&title, theme.ink, "Choose Yes on that device", &area, false);
         } else {
-            let title = format!("Connecting to {name}");
-            self.paint_message(&title, theme.ink, "", &area, false);
+            self.paint_message("Connecting", theme.ink, &format!("to {name}"), &area, false);
         }
         button("Cancel", &layout.button, false, theme);
     }

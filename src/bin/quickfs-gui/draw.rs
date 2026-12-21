@@ -168,6 +168,12 @@ pub fn progress_bar(area: Area, part: f64, theme: &Theme) {
     }
 }
 
+pub fn switch(x: i32, y: i32, on: bool, theme: &Theme) {
+    let (track, knob) = if on { (theme.good, x + 19) } else { (theme.muted, x + 3) };
+    rounded(Area { x, y, w: 38, h: 22 }, track, 11);
+    draw::draw_circle_fill(knob, y + 3, 16, theme.surface);
+}
+
 pub fn button(label: &str, area: &Area, strong: bool, theme: &Theme) {
     let (ink, back) = if strong { (theme.back, theme.ink) } else { (theme.ink, theme.surface) };
     rounded(*area, if strong { theme.ink } else { theme.line }, 7);

@@ -1,14 +1,15 @@
 //! The encrypted channel between two devices.
 //!
-//! Noise `XX` over TCP. Both sides prove their ID during the handshake. What a
+//! Noise `XX` over TCP, or over iroh for devices elsewhere. Both sides prove their ID during the handshake. What a
 //! device may do after that is up to the receiver: see [`crate::receive`].
 
 use crate::config::Config;
 use crate::id::DeviceId;
+use crate::internet;
 use crate::{Result, printable};
 use snow::{Builder, HandshakeState, TransportState};
 use std::io::{ErrorKind, Read, Write};
-use std::net::TcpStream;
+use std::net::{Shutdown, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -60,6 +61,8 @@ pub enum Kind {
     Yes = b'Y',
     /// Receiver: this device isn't allowed to send files here.
     No = b'N',
+    /// Receiver, over the internet only: how many bytes of data arrived so far.
+    Progress = b'P',
     /// Receiver: everything is saved.
     Saved = b'S',
     /// Either side: giving up, with a reason to show the user.
@@ -69,15 +72,90 @@ pub enum Kind {
 impl Kind {
     fn from_byte(byte: u8) -> Result<Self> {
         use Kind::*;
-        [Ask, Offer, File, Data, End, Yes, No, Saved, Abort]
+        [Ask, Offer, File, Data, End, Yes, No, Progress, Saved, Abort]
             .into_iter()
             .find(|kind| *kind as u8 == byte)
             .ok_or_else(|| "The other device sent something this version doesn't understand".into())
     }
 }
 
+/// What carries a channel's bytes.
+pub enum Link {
+    Local(TcpStream),
+    Internet(internet::Stream),
+}
+
+impl From<TcpStream> for Link {
+    fn from(stream: TcpStream) -> Self {
+        Self::Local(stream)
+    }
+}
+
+impl From<internet::Stream> for Link {
+    fn from(stream: internet::Stream) -> Self {
+        Self::Internet(stream)
+    }
+}
+
+impl Link {
+    fn set_timeout(&mut self, timeout: Duration) -> std::io::Result<()> {
+        match self {
+            Self::Local(stream) => {
+                stream.set_read_timeout(Some(timeout))?;
+                stream.set_write_timeout(Some(timeout))
+            }
+            Self::Internet(stream) => {
+                stream.set_timeout(timeout);
+                Ok(())
+            }
+        }
+    }
+
+    fn has_incoming(&mut self) -> std::io::Result<bool> {
+        match self {
+            Self::Local(stream) => {
+                stream.set_nonblocking(true)?;
+                let peeked = stream.peek(&mut [0]);
+                stream.set_nonblocking(false)?;
+                Ok(!matches!(peeked, Err(e) if e.kind() == ErrorKind::WouldBlock))
+            }
+            Self::Internet(stream) => Ok(stream.has_incoming()),
+        }
+    }
+
+    /// Nothing more will be written.
+    fn finish(&mut self) {
+        match self {
+            Self::Local(stream) => drop(stream.shutdown(Shutdown::Write)),
+            Self::Internet(stream) => stream.finish(),
+        }
+    }
+}
+
+impl Read for Link {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Local(stream) => stream.read(buffer),
+            Self::Internet(stream) => stream.read(buffer),
+        }
+    }
+}
+
+impl Write for Link {
+    fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Local(stream) => stream.write(buffer),
+            Self::Internet(stream) => stream.write(buffer),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 pub struct Channel {
-    stream: TcpStream,
+    link: Link,
     noise: TransportState,
     /// Plaintext being sent or received; byte 0 is the [`Kind`].
     message: Vec<u8>,
@@ -90,36 +168,35 @@ pub struct Channel {
 impl Channel {
     /// Opens a channel as the sending side. Fails unless the other end proves
     /// it is `target`.
-    pub fn connect(mut stream: TcpStream, me: &Config, target: DeviceId) -> Result<Self> {
-        prepare(&stream)?;
+    pub fn connect(link: impl Into<Link>, me: &Config, target: DeviceId) -> Result<Self> {
+        let mut link = prepare(link.into())?;
         let mut noise = builder(me)?.build_initiator()?;
-        write_handshake(&mut stream, &mut noise, b"")?;
-        let peer_name = read_handshake(&mut stream, &mut noise)?;
+        write_handshake(&mut link, &mut noise, b"")?;
+        let peer_name = read_handshake(&mut link, &mut noise)?;
         // Check before the last step, which tells the other side who we are.
         if remote_id(&noise)? != target {
             return Err("A different device answered".into());
         }
-        write_handshake(&mut stream, &mut noise, short_name(&me.name).as_bytes())?;
-        Self::finish(stream, noise, peer_name)
+        write_handshake(&mut link, &mut noise, short_name(&me.name).as_bytes())?;
+        Self::finish(link, noise, peer_name)
     }
 
     /// Opens a channel as the receiving side.
-    pub fn accept(mut stream: TcpStream, me: &Config) -> Result<Self> {
-        prepare(&stream)?;
+    pub fn accept(link: impl Into<Link>, me: &Config) -> Result<Self> {
+        let mut link = prepare(link.into())?;
         let mut noise = builder(me)?.build_responder()?;
-        read_handshake(&mut stream, &mut noise)?;
-        write_handshake(&mut stream, &mut noise, short_name(&me.name).as_bytes())?;
-        let peer_name = read_handshake(&mut stream, &mut noise)?;
-        Self::finish(stream, noise, peer_name)
+        read_handshake(&mut link, &mut noise)?;
+        write_handshake(&mut link, &mut noise, short_name(&me.name).as_bytes())?;
+        let peer_name = read_handshake(&mut link, &mut noise)?;
+        Self::finish(link, noise, peer_name)
     }
 
-    fn finish(stream: TcpStream, noise: HandshakeState, peer_name: String) -> Result<Self> {
-        stream.set_read_timeout(Some(STALL_TIMEOUT))?;
-        stream.set_write_timeout(Some(STALL_TIMEOUT))?;
+    fn finish(mut link: Link, noise: HandshakeState, peer_name: String) -> Result<Self> {
+        link.set_timeout(STALL_TIMEOUT)?;
         Ok(Self {
             peer: remote_id(&noise)?,
             peer_name,
-            stream,
+            link,
             noise: noise.into_transport_mode()?,
             message: vec![0; MAX_MESSAGE],
             frame: vec![0; 2 + MAX_FRAME],
@@ -148,24 +225,25 @@ impl Channel {
     fn send_message(&mut self, len: usize) -> Result<()> {
         let sealed = self.noise.write_message(&self.message[..len], &mut self.frame[2..])?;
         self.frame[..2].copy_from_slice(&(sealed as u16).to_be_bytes());
-        self.stream.write_all(&self.frame[..2 + sealed]).map_err(lost)?;
+        self.link.write_all(&self.frame[..2 + sealed]).map_err(lost)?;
         Ok(())
     }
 
     /// Waits for the next message.
     pub fn receive(&mut self) -> Result<(Kind, &[u8])> {
-        let frame = read_frame(&mut self.stream, &mut self.frame).map_err(lost)?;
+        let frame = read_frame(&mut self.link, &mut self.frame).map_err(lost)?;
         let len = self.noise.read_message(frame, &mut self.message)?;
         let (kind, body) = self.message[..len].split_first().ok_or("Empty message")?;
         Ok((Kind::from_byte(*kind)?, body))
     }
 
     /// True if the other side sent something, or hung up. Never waits.
-    pub fn has_incoming(&self) -> Result<bool> {
-        self.stream.set_nonblocking(true)?;
-        let peeked = self.stream.peek(&mut [0]);
-        self.stream.set_nonblocking(false)?;
-        Ok(!matches!(peeked, Err(e) if e.kind() == ErrorKind::WouldBlock))
+    pub fn has_incoming(&mut self) -> Result<bool> {
+        Ok(self.link.has_incoming()?)
+    }
+
+    pub fn is_over_internet(&self) -> bool {
+        matches!(self.link, Link::Internet(_))
     }
 
     /// Asks for permission to send files, now and in the future.
@@ -205,6 +283,15 @@ impl Channel {
         }
     }
 
+    /// Calls off a transfer from the sending side.
+    pub fn cancel(self, reason: &str) {
+        match self.link {
+            // A reason would have to wait behind megabytes still on the way.
+            Link::Internet(stream) => stream.cancel(),
+            Link::Local(_) => self.abort(reason),
+        }
+    }
+
     /// Tells the other side why we're giving up, then makes sure it had a
     /// chance to read that: closing with unread data would discard it.
     pub fn abort(mut self, reason: &str) {
@@ -212,53 +299,54 @@ impl Channel {
         if self.send(Kind::Abort, reason.as_bytes()).is_err() {
             return;
         }
-        let _ = self.stream.shutdown(std::net::Shutdown::Write);
-        let _ = self.stream.set_read_timeout(Some(Duration::from_secs(2)));
+        self.link.finish();
+        let _ = self.link.set_timeout(Duration::from_secs(2));
         let give_up = Instant::now() + Duration::from_secs(10);
         while Instant::now() < give_up {
-            if !matches!(self.stream.read(&mut self.frame), Ok(1..)) {
+            if !matches!(self.link.read(&mut self.frame), Ok(1..)) {
                 break;
             }
         }
     }
 }
 
-fn prepare(stream: &TcpStream) -> Result<()> {
-    stream.set_nonblocking(false)?;
-    stream.set_nodelay(true)?;
-    stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
-    stream.set_write_timeout(Some(HANDSHAKE_TIMEOUT))?;
-    Ok(())
+fn prepare(mut link: Link) -> Result<Link> {
+    if let Link::Local(stream) = &link {
+        stream.set_nonblocking(false)?;
+        stream.set_nodelay(true)?;
+    }
+    link.set_timeout(HANDSHAKE_TIMEOUT)?;
+    Ok(link)
 }
 
 fn builder(me: &Config) -> Result<Builder<'_>> {
     Ok(Builder::new(PATTERN.parse()?).local_private_key(&me.key.private)?.prologue(PROLOGUE)?)
 }
 
-fn write_handshake(stream: &mut TcpStream, noise: &mut HandshakeState, body: &[u8]) -> Result<()> {
+fn write_handshake(link: &mut Link, noise: &mut HandshakeState, body: &[u8]) -> Result<()> {
     let mut frame = [0; 1024];
     let len = noise.write_message(body, &mut frame[2..])?;
     frame[..2].copy_from_slice(&(len as u16).to_be_bytes());
-    stream.write_all(&frame[..2 + len]).map_err(lost)?;
+    link.write_all(&frame[..2 + len]).map_err(lost)?;
     Ok(())
 }
 
-fn read_handshake(stream: &mut TcpStream, noise: &mut HandshakeState) -> Result<String> {
+fn read_handshake(link: &mut Link, noise: &mut HandshakeState) -> Result<String> {
     let mut frame = [0; 1024];
     let mut body = [0; 1024];
-    let frame = read_frame(stream, &mut frame).map_err(lost)?;
+    let frame = read_frame(link, &mut frame).map_err(lost)?;
     let len = noise.read_message(frame, &mut body)?;
     Ok(printable(&String::from_utf8_lossy(&body[..len])))
 }
 
-fn read_frame<'a>(stream: &mut TcpStream, buffer: &'a mut [u8]) -> std::io::Result<&'a [u8]> {
+fn read_frame<'a>(link: &mut Link, buffer: &'a mut [u8]) -> std::io::Result<&'a [u8]> {
     let mut len = [0; 2];
-    stream.read_exact(&mut len)?;
+    link.read_exact(&mut len)?;
     let len = u16::from_be_bytes(len) as usize;
     if len > buffer.len() {
         return Err(ErrorKind::InvalidData.into());
     }
-    stream.read_exact(&mut buffer[..len])?;
+    link.read_exact(&mut buffer[..len])?;
     Ok(&buffer[..len])
 }
 

@@ -1,12 +1,14 @@
-//! Finding devices on the local network with mDNS (Bonjour).
+//! Finding devices: on the local network with mDNS (Bonjour), and anywhere else
+//! through [`Internet`].
 
 use crate::id::DeviceId;
+use crate::internet::Internet;
 use crate::{Result, printable};
 use mdns_sd::{IfKind, ResolvedService, ServiceDaemon, ServiceEvent, ServiceInfo};
 use std::collections::HashMap;
 use std::net::{SocketAddr, SocketAddrV4};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const SERVICE: &str = "_quickfs._tcp.local.";
 /// Seconds others keep listing a device that vanished without saying goodbye.
@@ -29,14 +31,21 @@ pub struct Network {
     /// `None` when multicast isn't available; saved addresses still work then.
     daemon: Option<ServiceDaemon>,
     peers: Peers,
+    joined: Instant,
+    pub internet: Internet,
 }
 
 impl Network {
     /// Starts looking for devices in the background, and keeps doing so.
-    pub fn join() -> Self {
+    pub fn join(internet: bool) -> Self {
         let peers = Peers::default();
         let daemon = Self::browse(peers.clone()).ok();
-        Self { daemon, peers }
+        Self { daemon, peers, joined: Instant::now(), internet: Internet::new(internet) }
+    }
+
+    /// Ignores the local network.
+    pub fn only(internet: Internet) -> Self {
+        Self { daemon: None, peers: Peers::default(), joined: Instant::now(), internet }
     }
 
     fn browse(peers: Peers) -> Result<ServiceDaemon> {
@@ -94,11 +103,17 @@ impl Network {
         self.peers.lock().unwrap().get(&id).map(|peer| peer.addresses.clone()).unwrap_or_default()
     }
 
+    /// How long ago the search started. Devices answer within a second or so.
+    pub fn age(&self) -> Duration {
+        self.joined.elapsed()
+    }
+
     /// Says goodbye, so other devices see this one leave right away.
     pub fn leave(&self) {
         if let Some(done) = self.daemon.as_ref().and_then(|d| d.shutdown().ok()) {
             let _ = done.recv_timeout(Duration::from_secs(1));
         }
+        self.internet.leave();
     }
 }
 

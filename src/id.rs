@@ -27,6 +27,11 @@ impl DeviceId {
         }
         Self(out)
     }
+
+    /// A key anyone who knows the ID can work out, for one `purpose`.
+    pub fn derive(&self, purpose: &str) -> [u8; 32] {
+        Sha256::new().chain_update(purpose).chain_update(" ").chain_update(self.0).finalize().into()
+    }
 }
 
 impl fmt::Display for DeviceId {

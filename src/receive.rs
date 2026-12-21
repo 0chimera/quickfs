@@ -11,7 +11,7 @@ use crate::config::Config;
 use crate::discovery::Network;
 use crate::id::DeviceId;
 use crate::send::{EXECUTABLE, FOLDER};
-use crate::wire::{ANSWER_TIMEOUT, Channel, Kind};
+use crate::wire::{ANSWER_TIMEOUT, Channel, Kind, Link};
 use crate::{Result, printable};
 use std::collections::HashMap;
 use std::ffi::OsString;
@@ -24,6 +24,10 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_CONNECTIONS: usize = 64;
+/// How often a sender elsewhere hears how much arrived: whatever comes first.
+/// It stops to wait for that, so it must hear before it did.
+const REPORT_INTERVAL: Duration = Duration::from_millis(200);
+const REPORT_BYTES: u64 = 128 << 10;
 const TEMPORARY: &str = ".quickfs-";
 /// Questions waiting for an answer at once. More are refused, so that nobody
 /// can bury this device in them.
@@ -75,30 +79,37 @@ pub fn start(config: Config, network: &Network, handler: Handler) -> Result<()> 
     })?;
     // Holding the port means no transfer is running, so these are left over
     // from a crash.
-    remove_leftovers(&config.current_downloads());
+    remove_leftovers(&config.latest().downloads);
     network.announce(config.id, &config.name, config.port)?;
 
     let config = Arc::new(config);
+    let id = config.id;
     let open = Arc::new(AtomicUsize::new(0));
     let gate = Arc::new(Gate::default());
+    let welcome = Arc::new(move |link: Link| {
+        if open.load(Ordering::Relaxed) >= MAX_CONNECTIONS {
+            return;
+        }
+        let slot = Slot::take(&open);
+        let (config, handler, gate) = (config.clone(), handler.clone(), gate.clone());
+        std::thread::spawn(move || {
+            let _slot = slot;
+            if let Ok(channel) = Channel::accept(link, &config) {
+                receive(channel, &config, &handler, &gate);
+            }
+        });
+    });
+    network.internet.listen(id, {
+        let welcome = welcome.clone();
+        Arc::new(move |stream| welcome(stream.into()))
+    });
     std::thread::spawn(move || {
         for stream in listener.incoming() {
-            let Ok(stream) = stream else {
+            match stream {
+                Ok(stream) => welcome(stream.into()),
                 // Usually out of file descriptors. Don't spin on it.
-                std::thread::sleep(Duration::from_millis(100));
-                continue;
-            };
-            if open.load(Ordering::Relaxed) >= MAX_CONNECTIONS {
-                continue;
+                Err(_) => std::thread::sleep(Duration::from_millis(100)),
             }
-            let slot = Slot::take(&open);
-            let (config, handler, gate) = (config.clone(), handler.clone(), gate.clone());
-            std::thread::spawn(move || {
-                let _slot = slot;
-                if let Ok(channel) = Channel::accept(stream, &config) {
-                    receive(channel, &config, &handler, &gate);
-                }
-            });
         }
     });
     Ok(())
@@ -127,7 +138,13 @@ struct Gate {
 }
 
 impl Gate {
-    fn admits(&self, channel: &Channel, config: &Config, name: &str, emit: &dyn Fn(Event)) -> bool {
+    fn admits(
+        &self,
+        channel: &mut Channel,
+        config: &Config,
+        name: &str,
+        emit: &dyn Fn(Event),
+    ) -> bool {
         let id = channel.peer;
         if config.is_allowed(id) {
             return true;
@@ -190,14 +207,14 @@ fn receive(mut channel: Channel, config: &Config, handler: &Handler, gate: &Gate
         None => channel.peer_name.clone(),
     };
 
-    let answer = if gate.admits(&channel, config, &from, &emit) { Kind::Yes } else { Kind::No };
+    let answer = if gate.admits(&mut channel, config, &from, &emit) { Kind::Yes } else { Kind::No };
     if channel.send(answer, &[]).is_err() || answer == Kind::No {
         return;
     }
     let Some((files, total)) = offer else { return };
     emit(Event::Started { from, files, total });
 
-    let downloads = config.current_downloads();
+    let downloads = config.latest().downloads;
     let mut inbox = match Inbox::create(&downloads) {
         Ok(inbox) => inbox,
         Err(e) => {
@@ -206,6 +223,7 @@ fn receive(mut channel: Channel, config: &Config, handler: &Handler, gate: &Gate
             return emit(Event::Failed { reason });
         }
     };
+    let mut reported = (Instant::now(), 0);
     loop {
         let (kind, body) = match channel.receive() {
             Ok(message) => message,
@@ -227,7 +245,16 @@ fn receive(mut channel: Channel, config: &Config, handler: &Handler, gate: &Gate
             return emit(Event::Failed { reason });
         }
         match kind {
-            Kind::Data => emit(Event::Progress { done: inbox.bytes }),
+            Kind::Data => {
+                emit(Event::Progress { done: inbox.bytes });
+                // On the local network data arrives as fast as it's sent.
+                let (at, bytes) = reported;
+                let due = at.elapsed() > REPORT_INTERVAL || inbox.bytes >= bytes + REPORT_BYTES;
+                if channel.is_over_internet() && due {
+                    reported = (Instant::now(), inbox.bytes);
+                    let _ = channel.send(Kind::Progress, &inbox.bytes.to_be_bytes());
+                }
+            }
             Kind::End => {
                 let saved = std::mem::take(&mut inbox.saved);
                 let bytes = inbox.bytes;

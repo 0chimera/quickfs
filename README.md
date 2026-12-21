@@ -9,8 +9,10 @@ There is also a command line version that does the same.
 
 - **No size limit.** Files go directly from disk to disk, so memory use stays the same
   whether you send a photo or a terabyte.
-- **No account, no server, no cloud.** Devices on the same network talk to each other
-  directly.
+- **Anywhere.** Devices on the same network find each other. Devices elsewhere connect
+  over the internet, with nothing to set up.
+- **No account, no cloud.** Files go straight to the other device and aren't stored
+  anywhere in between.
 - **Encrypted**, end to end. A new device has to ask before it can send you anything.
 - **Light.** Native programs of a few megabytes, with no browser inside.
 
@@ -39,10 +41,14 @@ Open QuickFS on two devices on the same network.
 
 A green dot means a device is ready to receive. Existing files are never overwritten.
 
+If the other device is somewhere else, choose **Add by ID** and enter the ID shown at the
+top of its window. The rest is the same.
+
 To send in both directions, add each device on the other one.
 
 The gear at the top opens the settings, where you choose the folder received files go to
-(Downloads, unless you change it) and take back the permission to send you files.
+(Downloads, unless you change it), take back the permission to send you files, and turn
+off the connection to devices on other networks.
 
 Other devices on the network can see your device's name and ID, but can't send you
 anything without your yes.
@@ -58,23 +64,35 @@ quickfs remove <device>          Forget a saved device
 quickfs receive                  Accept files until you press Ctrl+C
 quickfs allow <device>           Let a device send files here without asking
 quickfs disallow <device>        Take that back
-quickfs set <setting> <value>    Change name, folder (for received files) or port
+quickfs set <setting> <value>    Change name, folder (for received files), port
+                                 or internet (on or off)
 quickfs id                       Show this device's ID
 ```
 
 The window and the command line share the same ID and saved devices.
 
-### Devices on another network
+### Over the internet
 
-Devices find each other on the same local network. If two devices can reach each other
-another way, such as a VPN like Tailscale or a forwarded port, use the ID with the address
-added to it:
+Like Syncthing, QuickFS needs no server of yours to reach a device on another network, but
+it does get help from public ones. They belong to [iroh](https://www.iroh.computer), the
+library QuickFS uses for this:
 
-```
-quickfs add 7K3M-Q9XD-2VTA@100.64.0.7
-```
+- A lookup server tells devices that know each other's ID how to get in touch.
+- The devices then connect directly, through the routers on both sides.
+- Where a router or firewall makes that impossible, a relay passes the data on. Relays are
+  shared by everyone and limit how much they carry, so big files take longer that way.
 
-In the window, enter the same under **Add by ID**.
+Files, their names and your device's name are encrypted from one device to the other. The
+servers can't read them, but they do see your IP address, when you're online and how much
+passes through a relay. Anyone who has your ID can find out your device's name, its IP
+address and whether it's online, and can ask to send you files. So only give your ID to
+people you trust with that.
+
+To stay on your own network, turn off **Reach devices anywhere** in the settings, or run
+`quickfs set internet off`. QuickFS then contacts nothing outside it.
+
+If a device can already be reached some other way, such as a VPN or a forwarded port, you
+can add its address to the ID, like `7K3M-Q9XD-2VTA@100.64.0.7`.
 
 ## Build it
 

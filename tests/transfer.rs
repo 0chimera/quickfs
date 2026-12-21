@@ -1,7 +1,14 @@
 //! Two devices on one machine, talking over a real socket.
 
+use iroh::address_lookup::{
+    AddressLookup, AddressLookupBuilder, AddressLookupBuilderError, EndpointData, EndpointInfo,
+    MemoryLookup,
+};
+use iroh::endpoint::presets;
+use iroh::{Endpoint, EndpointId};
 use quickfs::config::{Config, Device};
 use quickfs::discovery::Network;
+use quickfs::internet::Internet;
 use quickfs::receive::{self, Event};
 use quickfs::send::{self, Sent, Status};
 use quickfs::wire::{Channel, Kind};
@@ -17,12 +24,69 @@ struct Pair {
     sender: Config,
     receiver: Config,
     device: Device,
+    /// What the sender is on. The receiver has its own.
     network: Network,
+    receiving: Network,
     events: Receiver<Event>,
 }
 
+/// Stands in for the public servers: a list of who is where.
+#[derive(Clone, Default, Debug)]
+struct Directory(MemoryLookup);
+
+#[derive(Debug)]
+struct Entry(MemoryLookup, EndpointId);
+
+impl AddressLookupBuilder for Directory {
+    fn into_address_lookup(
+        self,
+        endpoint: &Endpoint,
+    ) -> Result<impl AddressLookup, AddressLookupBuilderError> {
+        Ok(Entry(self.0, endpoint.id()))
+    }
+}
+
+impl AddressLookup for Entry {
+    fn publish(&self, data: &EndpointData) {
+        self.0.set_endpoint_info(EndpointInfo::from_parts(self.1, data.clone()));
+    }
+}
+
+impl Directory {
+    fn internet(&self) -> Internet {
+        let directory = self.clone();
+        Internet::with(true, move || {
+            Endpoint::builder(presets::Minimal)
+                .address_lookup(directory.0.clone())
+                .address_lookup(directory.clone())
+        })
+    }
+}
+
 impl Pair {
+    /// Both devices are on the same network.
     fn new(name: &str) -> Self {
+        Self::on(name, Network::join(false), Network::join(false))
+    }
+
+    /// Both devices only know each other's ID.
+    fn apart(name: &str) -> Self {
+        let directory = Directory::default();
+        let network = || Network::only(directory.internet());
+        let mut pair = Self::on(&format!("{name}-apart"), network(), network());
+        pair.device.address = None;
+        pair.sender.save_device(pair.device.clone()).unwrap();
+        while pair.network.internet.reachable([pair.device.id]).is_empty() {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        pair
+    }
+
+    fn both_ways(name: &str) -> [Self; 2] {
+        [Self::new(name), Self::apart(name)]
+    }
+
+    fn on(name: &str, network: Network, receiving: Network) -> Self {
         let root = std::env::temp_dir().join(format!("quickfs-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let mut sender = Config::open_in(root.join("sender")).unwrap();
@@ -39,15 +103,14 @@ impl Pair {
             name: receiver.id.to_string(),
         };
         sender.save_device(device.clone()).unwrap();
-        let network = Network::join();
         let (tx, events) = channel();
         let tx = std::sync::Mutex::new(tx);
         let handler = move |_, event| {
             let _ = tx.lock().unwrap().send(event);
         };
-        receive::start(receiver.clone(), &network, std::sync::Arc::new(handler)).unwrap();
+        receive::start(receiver.clone(), &receiving, std::sync::Arc::new(handler)).unwrap();
         fs::create_dir_all(root.join("src")).unwrap();
-        Self { root, sender, receiver, device, network, events }
+        Self { root, sender, receiver, device, network, receiving, events }
     }
 
     fn file(&self, name: &str, content: &[u8]) -> PathBuf {
@@ -104,33 +167,34 @@ fn noise(len: usize) -> Vec<u8> {
 
 #[test]
 fn files_and_folders_arrive_intact() {
-    let pair = Pair::new("intact");
-    // Around the edges of one and two messages.
-    let sizes = [0, 1, 65517, 65518, 65519, 131036, 3_000_000];
-    let mut paths = Vec::new();
-    for size in sizes {
-        paths.push(pair.file(&format!("{size}.bin"), &noise(size)));
-    }
-    pair.file("album/one.txt", b"one");
-    pair.file("album/deep/er/two é.txt", b"two");
-    fs::create_dir_all(pair.root.join("src/album/empty")).unwrap();
-    paths.push(pair.root.join("src/album"));
+    for pair in Pair::both_ways("intact") {
+        // Around the edges of one and two messages.
+        let sizes = [0, 1, 65517, 65518, 65519, 131036, 3_000_000];
+        let mut paths = Vec::new();
+        for size in sizes {
+            paths.push(pair.file(&format!("{size}.bin"), &noise(size)));
+        }
+        pair.file("album/one.txt", b"one");
+        pair.file("album/deep/er/two é.txt", b"two");
+        fs::create_dir_all(pair.root.join("src/album/empty")).unwrap();
+        paths.push(pair.root.join("src/album"));
 
-    let sent = pair.send(&paths).unwrap();
-    assert_eq!(sent.files, 9);
-    assert!(sent.skipped.is_empty());
-    let Event::Finished { saved, bytes } = pair.outcome() else { panic!() };
-    assert_eq!(saved.len(), 8);
-    assert_eq!(bytes, sizes.iter().sum::<usize>() as u64 + 6);
-    assert_eq!(bytes, sent.bytes);
-    for size in sizes {
-        assert!(fs::read(pair.received(&format!("{size}.bin"))).unwrap() == noise(size));
+        let sent = pair.send(&paths).unwrap();
+        assert_eq!(sent.files, 9);
+        assert!(sent.skipped.is_empty());
+        let Event::Finished { saved, bytes } = pair.outcome() else { panic!() };
+        assert_eq!(saved.len(), 8);
+        assert_eq!(bytes, sizes.iter().sum::<usize>() as u64 + 6);
+        assert_eq!(bytes, sent.bytes);
+        for size in sizes {
+            assert!(fs::read(pair.received(&format!("{size}.bin"))).unwrap() == noise(size));
+        }
+        assert_eq!(fs::read(pair.received("album/deep/er/two é.txt")).unwrap(), b"two");
+        assert!(pair.received("album/empty").is_dir());
+        assert!(!pair.downloads().iter().any(|n| n.starts_with(".quickfs-")));
+        // The name the other device goes by was picked up on the way.
+        assert_eq!(pair.sender.devices().unwrap()[0].name, "Receiver");
     }
-    assert_eq!(fs::read(pair.received("album/deep/er/two é.txt")).unwrap(), b"two");
-    assert!(pair.received("album/empty").is_dir());
-    assert!(!pair.downloads().iter().any(|n| n.starts_with(".quickfs-")));
-    // The name the other device goes by was picked up on the way.
-    assert_eq!(pair.sender.devices().unwrap()[0].name, "Receiver");
 }
 
 #[test]
@@ -170,32 +234,34 @@ fn metadata_is_kept() {
 
 #[test]
 fn cancelling_leaves_nothing_behind() {
-    let pair = Pair::new("cancel");
-    let path = pair.file("big.bin", &noise(20_000_000));
-    let cancel = AtomicBool::new(false);
-    let result =
-        send::send(&pair.sender, &pair.network, &pair.device, &[path], &cancel, |status| {
-            if let Status::Sending { done, .. } = status {
-                cancel.store(done > 5_000_000, Ordering::Relaxed);
-            }
-        });
-    assert_eq!(result.unwrap_err().to_string(), "Cancelled");
-    let Event::Failed { reason } = pair.outcome() else { panic!() };
-    assert_eq!(reason, "Cancelled");
-    std::thread::sleep(Duration::from_millis(200));
-    assert!(pair.downloads().is_empty());
+    for pair in Pair::both_ways("cancel") {
+        let path = pair.file("big.bin", &noise(20_000_000));
+        let cancel = AtomicBool::new(false);
+        let result =
+            send::send(&pair.sender, &pair.network, &pair.device, &[path], &cancel, |status| {
+                if let Status::Sending { done, .. } = status {
+                    cancel.store(done > 5_000_000, Ordering::Relaxed);
+                }
+            });
+        assert_eq!(result.unwrap_err().to_string(), "Cancelled");
+        let Event::Failed { reason } = pair.outcome() else { panic!() };
+        assert_eq!(reason, "Cancelled");
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(pair.downloads().is_empty());
+    }
 }
 
 #[test]
 fn the_sender_learns_why_the_receiver_stopped() {
-    let pair = Pair::new("refused");
-    let downloads = pair.root.join("downloads");
-    fs::write(&downloads, b"not a folder").unwrap();
-    // Whether that happens mid-file or when everything has already been sent.
-    for size in [20_000_000, 10] {
-        let path = pair.file("file.bin", &noise(size));
-        let error = pair.send(&[path]).unwrap_err().to_string();
-        assert!(error.contains("The other device stopped: Can't write to"), "{error}");
+    for pair in Pair::both_ways("refused") {
+        let downloads = pair.root.join("downloads");
+        fs::write(&downloads, b"not a folder").unwrap();
+        // Whether that happens mid-file or when everything has already been sent.
+        for size in [20_000_000, 10] {
+            let path = pair.file("file.bin", &noise(size));
+            let error = pair.send(&[path]).unwrap_err().to_string();
+            assert!(error.contains("The other device stopped: Can't write to"), "{error}");
+        }
     }
 }
 
@@ -229,27 +295,28 @@ impl Pair {
     }
 
     /// Everything but the events, which can't be shared between threads.
-    fn sending(&self, path: PathBuf) -> impl FnOnce() -> quickfs::Result<Sent> + Send + use<> {
-        let (sender, device) = (self.sender.clone(), self.device.clone());
+    fn sending(&self, path: PathBuf) -> impl FnOnce() -> quickfs::Result<Sent> + Send {
+        let (sender, device, network) = (&self.sender, &self.device, &self.network);
         move || {
             let cancel = AtomicBool::new(false);
-            send::send(&sender, &Network::join(), &device, &[path], &cancel, |_| {})
+            send::send(sender, network, device, &[path], &cancel, |_| {})
         }
     }
 }
 
 #[test]
 fn strangers_need_a_yes_which_is_remembered() {
-    let pair = Pair::new("yes");
-    pair.receiver.disallow(pair.sender.id).unwrap();
-    let path = pair.file("hello.txt", b"hello");
-    asked(&pair, true, pair.sending(path.clone())).unwrap();
-    assert_eq!(pair.downloads(), ["hello.txt"]);
-    assert!(matches!(pair.outcome(), Event::Finished { .. }));
-    // No more questions from here on.
-    pair.send(&[path]).unwrap();
-    assert!(matches!(pair.outcome(), Event::Finished { .. }));
-    assert_eq!(pair.ask().unwrap(), Some(true));
+    for pair in Pair::both_ways("yes") {
+        pair.receiver.disallow(pair.sender.id).unwrap();
+        let path = pair.file("hello.txt", b"hello");
+        asked(&pair, true, pair.sending(path.clone())).unwrap();
+        assert_eq!(pair.downloads(), ["hello.txt"]);
+        assert!(matches!(pair.outcome(), Event::Finished { .. }));
+        // No more questions from here on.
+        pair.send(&[path]).unwrap();
+        assert!(matches!(pair.outcome(), Event::Finished { .. }));
+        assert_eq!(pair.ask().unwrap(), Some(true));
+    }
 }
 
 #[test]
@@ -268,19 +335,21 @@ fn a_no_keeps_everything_out() {
 
 #[test]
 fn a_question_goes_away_with_the_device_that_asked() {
-    let pair = Pair::new("withdrawn");
-    pair.receiver.disallow(pair.sender.id).unwrap();
-    let cancel = AtomicBool::new(false);
-    let mut channel = send::connect(&pair.sender, &pair.network, &pair.device, &cancel).unwrap();
-    // Gives up as soon as it learns that someone has to be asked.
-    let answer = channel.ask(&cancel, || cancel.store(true, Ordering::Relaxed));
-    assert_eq!(answer.unwrap(), None);
-    drop(channel);
-    let next = || pair.events.recv_timeout(Duration::from_secs(20)).unwrap();
-    // Held on to, because dropping a question counts as a no.
-    let question = next();
-    assert!(matches!(question, Event::Asked { .. }));
-    assert!(matches!(next(), Event::Withdrawn));
+    for pair in Pair::both_ways("withdrawn") {
+        pair.receiver.disallow(pair.sender.id).unwrap();
+        let cancel = AtomicBool::new(false);
+        let mut channel =
+            send::connect(&pair.sender, &pair.network, &pair.device, &cancel).unwrap();
+        // Gives up as soon as it learns that someone has to be asked.
+        let answer = channel.ask(&cancel, || cancel.store(true, Ordering::Relaxed));
+        assert_eq!(answer.unwrap(), None);
+        drop(channel);
+        let next = || pair.events.recv_timeout(Duration::from_secs(20)).unwrap();
+        // Held on to, because dropping a question counts as a no.
+        let question = next();
+        assert!(matches!(question, Event::Asked { .. }));
+        assert!(matches!(next(), Event::Withdrawn));
+    }
 }
 
 #[test]
@@ -291,6 +360,39 @@ fn the_folder_can_change_while_running() {
     other.set("folder", elsewhere.to_str().unwrap()).unwrap();
     pair.send(&[pair.file("a.txt", b"a")]).unwrap();
     assert_eq!(fs::read(elsewhere.join("a.txt")).unwrap(), b"a");
+}
+
+#[test]
+fn being_reachable_from_elsewhere_can_be_switched_off() {
+    let pair = Pair::apart("off");
+    let path = pair.file("a.txt", b"a");
+    pair.receiving.internet.switch(false);
+    while !pair.network.internet.reachable([pair.device.id]).is_empty() {}
+    let error = pair.send(std::slice::from_ref(&path)).unwrap_err().to_string();
+    assert!(error.contains("Can't reach"), "{error}");
+    pair.receiving.internet.switch(true);
+    while pair.network.internet.reachable([pair.device.id]).is_empty() {}
+    pair.send(&[path]).unwrap();
+    assert_eq!(pair.downloads(), ["a.txt"]);
+
+    pair.network.internet.switch(false);
+    assert!(pair.network.internet.connect(pair.device.id).is_err());
+}
+
+#[test]
+fn progress_counts_what_arrived() {
+    let pair = Pair::apart("progress");
+    let path = pair.file("big.bin", &noise(60_000_000));
+    let (cancel, mut last) = (AtomicBool::new(false), 0);
+    send::send(&pair.sender, &pair.network, &pair.device, &[path], &cancel, |status| {
+        if let Status::Sending { done, total, .. } = status {
+            assert!(done >= last && done <= total);
+            last = done;
+        }
+    })
+    .unwrap();
+    let Event::Finished { bytes, .. } = pair.outcome() else { panic!() };
+    assert_eq!(bytes, 60_000_000);
 }
 
 /// Speaks the protocol directly, to do things the real sender never would.

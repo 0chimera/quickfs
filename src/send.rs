@@ -2,7 +2,8 @@
 
 use crate::config::{Config, Device};
 use crate::discovery::Network;
-use crate::wire::{Channel, Kind, MAX_DATA};
+use crate::internet::WINDOW;
+use crate::wire::{Channel, Kind, Link, MAX_DATA};
 use crate::{DEFAULT_PORT, Result};
 use std::collections::HashSet;
 use std::fs::{self, File};
@@ -14,6 +15,9 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(6);
+
+/// Over the internet, at least this much is on the way at once.
+const MIN_ON_THE_WAY: u64 = 256 << 10;
 
 /// The error [`send`] ends with when it was asked to stop.
 pub const CANCELLED: &str = "Cancelled";
@@ -75,83 +79,98 @@ pub fn send(
         let _ = config.save_device(Device { name, ..device.clone() });
     }
 
-    let mut done = 0;
-    for item in &items {
-        let start = done;
-        status(Status::Sending { done, total, file: &item.path });
-        let result = send_item(&mut channel, item, cancel, |n| {
-            done += n;
-            // The file may have grown since it was counted.
-            let done = done.min(total);
-            status(Status::Sending { done, total, file: &item.path });
-        });
-        match result {
-            Ok(true) if item.is_folder => {}
-            Ok(true) => {
-                sent.files += 1;
-                sent.bytes += done - start;
-            }
-            Ok(false) => sent.skipped.push(item.source.clone()),
-            Err(Stop::Local(reason)) => {
-                channel.abort(&reason);
-                return Err(reason.into());
-            }
-            Err(Stop::Connection(error)) => return Err(remote_reason(&mut channel, error)),
+    let mut transfer = Transfer {
+        channel,
+        cancel,
+        status,
+        total,
+        done: 0,
+        sent: 0,
+        arrived: 0,
+        limit: MIN_ON_THE_WAY,
+        measured: (Instant::now(), 0),
+        checked: Instant::now(),
+    };
+    match transfer.run(&items, &mut sent) {
+        Ok(()) => Ok(sent),
+        Err(Stop::Local(reason)) => {
+            transfer.channel.cancel(&reason);
+            Err(reason.into())
         }
-        done = start + item.size;
-    }
-
-    if let Err(error) = channel.send(Kind::End, &[]) {
-        return Err(remote_reason(&mut channel, error));
-    }
-    match channel.receive()? {
-        (Kind::Saved, _) => Ok(sent),
-        (Kind::Abort, reason) => Err(aborted(reason)),
-        _ => Err("The other device sent something unexpected".into()),
+        Err(Stop::Remote(reason)) => Err(reason.into()),
+        Err(Stop::Connection(error)) => {
+            // When the receiver gives up it says why. Prefer that over
+            // "broken pipe". It may be behind a few progress reports.
+            loop {
+                match transfer.listen() {
+                    Ok(_) => {}
+                    Err(Stop::Remote(reason)) => return Err(reason.into()),
+                    Err(_) => return Err(error),
+                }
+            }
+        }
     }
 }
 
-/// Opens a channel to a device, trying every address it might be at.
+/// Opens a channel to a device, trying every way to get there.
 pub fn connect(
     config: &Config,
     network: &Network,
     device: &Device,
     cancel: &AtomicBool,
 ) -> Result<Channel> {
-    let deadline = Instant::now() + CONNECT_TIMEOUT;
+    let started = Instant::now();
     let (results, incoming) = mpsc::channel();
-    let mut tried = HashSet::new();
-    let mut wrong_device = false;
-
-    if let Some(address) = device.address.clone() {
+    let attempt = |from: Way, open: Box<dyn FnOnce() -> Result<Link> + Send>| {
         let (config, results, id) = (config.clone(), results.clone(), device.id);
         std::thread::spawn(move || {
-            for address in resolve(&address) {
-                let _ = results.send((true, attempt(address, &config, id)));
-            }
+            let channel = open().map(|link| Channel::connect(link, &config, id).ok());
+            let _ = results.send((from, channel));
         });
+    };
+    let mut tried = HashSet::new();
+    let mut wrong_device = false;
+    let mut internet = None;
+
+    if let Some(address) = device.address.clone() {
+        attempt(Way::Address, Box::new(move || dial(&resolve(&address))));
     }
-    while Instant::now() < deadline {
+    loop {
         if cancel.load(Ordering::Relaxed) {
             return Err(CANCELLED.into());
         }
         for address in network.addresses(device.id) {
             if tried.insert(address) {
-                let (config, results, id) = (config.clone(), results.clone(), device.id);
-                std::thread::spawn(move || {
-                    let _ = results.send((false, attempt(address, &config, id)));
-                });
+                attempt(Way::Nearby, Box::new(move || dial(&[address])));
             }
+        }
+        // The local network is faster, so it goes first if there is a chance
+        // that the device is there.
+        let elsewhere = if tried.is_empty() && device.address.is_none() {
+            network.age() > Duration::from_secs(1)
+        } else {
+            started.elapsed() > Duration::from_secs(2)
+        };
+        if elsewhere && internet.is_none() && network.internet.is_on() {
+            internet = Some(true);
+            let (over, id) = (network.internet.clone(), device.id);
+            attempt(Way::Internet, Box::new(move || Ok(over.connect(id)?.into())));
         }
         match incoming.recv_timeout(Duration::from_millis(50)) {
             Ok((_, Ok(Some(channel)))) => return Ok(channel),
-            Ok((typed_in, Ok(None))) => wrong_device |= typed_in,
+            Ok((Way::Address, Ok(None))) => wrong_device = true,
+            Ok((Way::Internet, _)) => internet = Some(false),
             _ => {}
+        }
+        if started.elapsed() > CONNECT_TIMEOUT && internet != Some(true) {
+            break;
         }
     }
     let address = device.address.as_deref().unwrap_or_default();
     Err(if wrong_device {
         format!("{address} answered, but it doesn't have the ID {}", device.id)
+    } else if network.internet.is_on() {
+        format!("Can't reach {}. Check that QuickFS is open there and it's online", device.name)
     } else {
         format!(
             "Can't reach {}. Check that QuickFS is open there and both devices are on the same network",
@@ -161,14 +180,23 @@ pub fn connect(
     .into())
 }
 
-/// `Ok(None)` means something answered, but not the device we want.
-fn attempt(
-    address: SocketAddr,
-    config: &Config,
-    id: crate::id::DeviceId,
-) -> Result<Option<Channel>> {
-    let stream = TcpStream::connect_timeout(&address, CONNECT_TIMEOUT)?;
-    Ok(Channel::connect(stream, config, id).ok())
+#[derive(Clone, Copy)]
+enum Way {
+    /// Where the user says it is.
+    Address,
+    Nearby,
+    Internet,
+}
+
+fn dial(addresses: &[SocketAddr]) -> Result<Link> {
+    let mut result = Err("Unknown address".into());
+    for address in addresses {
+        match TcpStream::connect_timeout(address, CONNECT_TIMEOUT) {
+            Ok(stream) => return Ok(stream.into()),
+            Err(e) => result = Err(e.into()),
+        }
+    }
+    result
 }
 
 fn resolve(address: &str) -> Vec<SocketAddr> {
@@ -235,6 +263,8 @@ fn add(
 enum Stop {
     /// Something went wrong here; the other device should be told.
     Local(String),
+    /// The other device gave up.
+    Remote(String),
     Connection(crate::Error),
 }
 
@@ -244,58 +274,153 @@ impl From<crate::Error> for Stop {
     }
 }
 
-/// Sends one file or folder. `Ok(false)` if it can't be opened.
-fn send_item(
-    channel: &mut Channel,
-    item: &Item,
-    cancel: &AtomicBool,
-    mut sent: impl FnMut(u64),
-) -> std::result::Result<bool, Stop> {
-    if item.is_folder {
-        channel.send(Kind::File, &header(FOLDER, 0, 0, &item.path))?;
-        return Ok(true);
+/// A transfer the other device agreed to.
+struct Transfer<'a, S> {
+    channel: Channel,
+    cancel: &'a AtomicBool,
+    status: S,
+    total: u64,
+    /// Bytes dealt with, including files that turned out to be unreadable.
+    done: u64,
+    /// Bytes handed to the connection, and how many of those have arrived.
+    sent: u64,
+    arrived: u64,
+    /// How many may be on the way: about two seconds' worth. With more, slow
+    /// connections would take forever to notice that a transfer was cancelled.
+    limit: u64,
+    /// When the speed was last measured, and what had arrived by then.
+    measured: (Instant, u64),
+    checked: Instant,
+}
+
+impl<S: FnMut(Status)> Transfer<'_, S> {
+    fn run(&mut self, items: &[Item], sent: &mut Sent) -> std::result::Result<(), Stop> {
+        for item in items {
+            let (before, done) = (self.sent, self.done);
+            self.report(&item.path);
+            if !self.send(item)? {
+                sent.skipped.push(item.source.clone());
+            } else if !item.is_folder {
+                sent.files += 1;
+                sent.bytes += self.sent - before;
+            }
+            // The file may have changed since it was counted.
+            self.done = done + item.size;
+        }
+        self.channel.send(Kind::End, &[])?;
+        let last = items.last().map_or("", |item| &item.path);
+        loop {
+            // What is still on the way can take a while to arrive.
+            while self.on_the_way() > 0 && !self.channel.has_incoming()? {
+                self.check_cancel()?;
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            if self.listen()? {
+                return Ok(());
+            }
+            self.report(last);
+        }
     }
-    let opened = File::open(&item.source).and_then(|file| Ok((file.metadata()?, file)));
-    let Ok((meta, mut file)) = opened else { return Ok(false) };
 
-    let modified = meta.modified().ok();
-    let modified = modified.and_then(|t| t.duration_since(UNIX_EPOCH).ok());
-    let flags = if is_executable(&meta) { EXECUTABLE } else { 0 };
-    let seconds = modified.map_or(0, |t| t.as_secs());
-    channel.send(Kind::File, &header(flags, meta.len(), seconds, &item.path))?;
+    /// Sends one file or folder. `Ok(false)` if it can't be opened.
+    fn send(&mut self, item: &Item) -> std::result::Result<bool, Stop> {
+        if item.is_folder {
+            self.channel.send(Kind::File, &header(FOLDER, 0, 0, &item.path))?;
+            return Ok(true);
+        }
+        let opened = File::open(&item.source).and_then(|file| Ok((file.metadata()?, file)));
+        let Ok((meta, mut file)) = opened else { return Ok(false) };
 
-    let mut left = meta.len();
-    let mut until_check = 0;
-    while left > 0 {
-        if cancel.load(Ordering::Relaxed) {
+        let modified = meta.modified().ok();
+        let modified = modified.and_then(|t| t.duration_since(UNIX_EPOCH).ok());
+        let flags = if is_executable(&meta) { EXECUTABLE } else { 0 };
+        let seconds = modified.map_or(0, |t| t.as_secs());
+        self.channel.send(Kind::File, &header(flags, meta.len(), seconds, &item.path))?;
+
+        let mut left = meta.len();
+        while left > 0 {
+            self.catch_up(&item.path)?;
+            let want = left.min(MAX_DATA as u64) as usize;
+            let got = match file.read(&mut self.channel.data_buffer()[..want]) {
+                Ok(0) => {
+                    return Err(Stop::Local(format!(
+                        "{} got shorter while it was being sent",
+                        item.path
+                    )));
+                }
+                Ok(n) => n,
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => return Err(Stop::Local(format!("Can't read {}: {e}", item.path))),
+            };
+            self.channel.send_data(got)?;
+            left -= got as u64;
+            self.sent += got as u64;
+            self.done += got as u64;
+            self.report(&item.path);
+        }
+        Ok(true)
+    }
+
+    /// Hears what the receiver has to say, and waits if too much is on the way.
+    fn catch_up(&mut self, file: &str) -> std::result::Result<(), Stop> {
+        loop {
+            self.check_cancel()?;
+            let full = self.on_the_way() >= self.limit;
+            if full || self.checked.elapsed() > Duration::from_millis(50) {
+                self.checked = Instant::now();
+                while self.channel.has_incoming()? {
+                    self.listen()?;
+                }
+            }
+            if self.on_the_way() < self.limit {
+                return Ok(());
+            }
+            self.report(file);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn check_cancel(&self) -> std::result::Result<(), Stop> {
+        if self.cancel.load(Ordering::Relaxed) {
             return Err(Stop::Local(CANCELLED.into()));
         }
-        // The receiver only speaks up mid-transfer when it has a problem.
-        if until_check == 0 {
-            if channel.has_incoming()? {
-                return Err(Stop::Connection("The connection was lost".into()));
-            }
-            until_check = 64;
-        }
-        until_check -= 1;
-
-        let want = left.min(MAX_DATA as u64) as usize;
-        let got = match file.read(&mut channel.data_buffer()[..want]) {
-            Ok(0) => {
-                return Err(Stop::Local(format!(
-                    "{} got shorter while it was being sent",
-                    item.path
-                )));
-            }
-            Ok(n) => n,
-            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-            Err(e) => return Err(Stop::Local(format!("Can't read {}: {e}", item.path))),
-        };
-        channel.send_data(got)?;
-        left -= got as u64;
-        sent(got as u64);
+        Ok(())
     }
-    Ok(true)
+
+    /// Bytes that left but may not have arrived. Megabytes over the internet,
+    /// but too little to matter on the local network.
+    fn on_the_way(&self) -> u64 {
+        if self.channel.is_over_internet() { self.sent - self.arrived } else { 0 }
+    }
+
+    fn report(&mut self, file: &str) {
+        let done = self.done.saturating_sub(self.on_the_way()).min(self.total);
+        (self.status)(Status::Sending { done, total: self.total, file });
+    }
+
+    /// Waits for the receiver to say something. True once it saved everything.
+    fn listen(&mut self) -> std::result::Result<bool, Stop> {
+        let unexpected = || Stop::Remote("The other device sent something unexpected".into());
+        match self.channel.receive()? {
+            (Kind::Progress, body) => {
+                let arrived = body.try_into().map(u64::from_be_bytes).map_err(|_| unexpected())?;
+                self.arrived = arrived.clamp(self.arrived, self.sent);
+                let (since, before) = self.measured;
+                if since.elapsed() > Duration::from_millis(200) {
+                    let speed = (self.arrived - before) as f64 / since.elapsed().as_secs_f64();
+                    self.limit = ((speed * 2.0) as u64).clamp(MIN_ON_THE_WAY, WINDOW.into());
+                    self.measured = (Instant::now(), self.arrived);
+                }
+                Ok(false)
+            }
+            (Kind::Saved, _) => Ok(true),
+            (Kind::Abort, reason) => Err(Stop::Remote(format!(
+                "The other device stopped: {}",
+                crate::printable(&String::from_utf8_lossy(reason))
+            ))),
+            _ => Err(unexpected()),
+        }
+    }
 }
 
 fn header(flags: u8, size: u64, modified: u64, path: &str) -> Vec<u8> {
@@ -304,19 +429,6 @@ fn header(flags: u8, size: u64, modified: u64, path: &str) -> Vec<u8> {
     out.extend_from_slice(&modified.to_be_bytes());
     out.extend_from_slice(path.as_bytes());
     out
-}
-
-/// When the receiver gives up it says why. Prefer that over "broken pipe".
-fn remote_reason(channel: &mut Channel, error: crate::Error) -> crate::Error {
-    match channel.receive() {
-        Ok((Kind::Abort, reason)) => aborted(reason),
-        _ => error,
-    }
-}
-
-fn aborted(reason: &[u8]) -> crate::Error {
-    format!("The other device stopped: {}", crate::printable(&String::from_utf8_lossy(reason)))
-        .into()
 }
 
 #[cfg(unix)]

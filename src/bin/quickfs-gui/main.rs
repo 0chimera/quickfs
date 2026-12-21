@@ -16,7 +16,7 @@ use quickfs::config::Config;
 use quickfs::discovery::Network;
 use quickfs::receive::{self, Event};
 use quickfs::send;
-use state::{Action, App, Message, Row, Throttle, post, work};
+use state::{Action, App, Message, Row, Throttle, post, watch, work};
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -43,7 +43,7 @@ fn main() {
         }
     };
 
-    let network = Arc::new(Network::join());
+    let network = Arc::new(Network::join(config.internet));
     let (messages, inbox) = channel();
     let (jobs, queue) = channel();
     let cancel = Arc::new(AtomicBool::new(false));
@@ -51,6 +51,12 @@ fn main() {
         let (config, network) = (config.clone(), network.clone());
         let (cancel, messages) = (cancel.clone(), messages.clone());
         std::thread::spawn(move || work(queue, config, network, cancel, messages));
+    }
+    let recheck = Arc::new(AtomicBool::new(false));
+    {
+        let (config, network) = (config.clone(), network.clone());
+        let (recheck, messages) = (recheck.clone(), messages.clone());
+        std::thread::spawn(move || watch(config, network, recheck, messages));
     }
     let receiving = {
         let messages = messages.clone();
@@ -64,7 +70,7 @@ fn main() {
         receive::start(config.clone(), &network, Arc::new(handler))
     };
 
-    let mut state = App::new(config, network.clone(), messages, jobs, cancel);
+    let mut state = App::new(config, network.clone(), messages, jobs, cancel, recheck);
     if let Err(e) = receiving {
         state.warn(format!("Can't receive: {e}"));
     }
@@ -350,6 +356,7 @@ fn click(canvas: &frame::Frame, hit: Hit, state: &Rc<RefCell<App>>, entry: &mut 
                 state.borrow_mut().set_folder(folder);
             }
         }
+        Hit::Internet => state.borrow_mut().toggle_internet(),
         Hit::Disallow(index) => state.borrow_mut().disallow(index),
     }
     repaint(canvas);

@@ -1,10 +1,11 @@
-//! QuickFS: send files of any size straight to another device on the network.
+//! QuickFS: send files of any size straight to another device.
 //!
 //! See `PROTOCOL.md` for what goes over the wire.
 
 pub mod config;
 pub mod discovery;
 pub mod id;
+pub mod internet;
 pub mod receive;
 pub mod send;
 pub mod wire;
