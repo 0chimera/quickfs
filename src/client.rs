@@ -54,6 +54,8 @@ struct State {
     view: View,
     /// Counts changes of the server. Threads that belong to an old one stop.
     generation: u64,
+    /// Doesn't stay in touch for now.
+    paused: bool,
     connection: Option<TcpStream>,
     collecting: bool,
     /// Letters that were dealt with, one way or another.
@@ -68,6 +70,7 @@ impl Client {
             status: Status::Off,
             view: View::default(),
             generation: 0,
+            paused: false,
             connection: None,
             collecting: false,
             seen: HashMap::new(),
@@ -111,6 +114,13 @@ impl Client {
         self.restart(self.state());
     }
 
+    /// Hangs up until this is called with `false`.
+    pub(crate) fn pause(&self, paused: bool) {
+        let mut state = self.state();
+        state.paused = paused;
+        self.restart(state);
+    }
+
     pub fn is_on(&self) -> bool {
         self.state().server.is_some()
     }
@@ -143,6 +153,7 @@ impl Client {
             let _ = connection.shutdown(Shutdown::Both);
         }
         if state.server.is_some()
+            && !state.paused
             && let Some(listener) = state.listener.clone()
         {
             state.status = Status::Connecting;

@@ -279,7 +279,7 @@ impl Channel {
         if target.into().is_some_and(|target| target != found) {
             return Err("A different device answered".into());
         }
-        write_handshake(&mut link, &mut noise, short_name(&me.name).as_bytes())?;
+        write_handshake(&mut link, &mut noise, short_name(&me.current_name()).as_bytes())?;
         Self::finish(link, noise, peer_name)
     }
 
@@ -288,7 +288,7 @@ impl Channel {
         let mut link = prepare(link.into())?;
         let mut noise = builder(me)?.build_responder()?;
         read_handshake(&mut link, &mut noise)?;
-        write_handshake(&mut link, &mut noise, short_name(&me.name).as_bytes())?;
+        write_handshake(&mut link, &mut noise, short_name(&me.current_name()).as_bytes())?;
         let peer_name = read_handshake(&mut link, &mut noise)?;
         Self::finish(link, noise, peer_name)
     }
@@ -300,7 +300,7 @@ impl Channel {
         let noise = noise.remote_public_key(to)?.prologue(LETTER_PROLOGUE)?;
         let mut noise = noise.build_initiator()?;
         let mut link = Link::Posting(Envelope::new(outer));
-        write_handshake(&mut link, &mut noise, short_name(&me.name).as_bytes())?;
+        write_handshake(&mut link, &mut noise, short_name(&me.current_name()).as_bytes())?;
         Self::finish(link, noise, String::new())
     }
 

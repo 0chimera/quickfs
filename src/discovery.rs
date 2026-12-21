@@ -1,21 +1,28 @@
 //! Finding devices: on the local network with mDNS (Bonjour), and anywhere else
 //! through a server or [`Internet`].
 
+#[cfg(any(target_os = "ios", all(test, target_vendor = "apple")))]
+mod bonjour;
+#[cfg(not(target_os = "ios"))]
+mod mdns;
+
 use crate::client::Client;
 use crate::config::{Config, Role};
 use crate::id::DeviceId;
 use crate::internet::Internet;
+use crate::receive::Door;
 use crate::wire::Link;
-use crate::{DEFAULT_PORT, Result, printable};
-use mdns_sd::{IfKind, ResolvedService, ServiceDaemon, ServiceEvent, ServiceInfo};
+use crate::{DEFAULT_PORT, Result};
+#[cfg(target_os = "ios")]
+use bonjour::Search;
+#[cfg(not(target_os = "ios"))]
+use mdns::Search;
 use std::collections::HashMap;
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
+use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-const SERVICE: &str = "_quickfs._tcp.local.";
-/// Seconds others keep listing a device that vanished without saying goodbye.
-const TTL: u32 = 60;
 /// Anyone can announce devices, so don't let the list grow forever.
 const MAX_PEERS: usize = 200;
 
@@ -30,13 +37,26 @@ pub struct Peer {
 
 type Peers = Arc<Mutex<HashMap<DeviceId, Peer>>>;
 
+/// How this device shows up on the network.
+#[derive(Clone)]
+struct Announcement {
+    id: DeviceId,
+    name: String,
+    port: u16,
+}
+
 pub struct Network {
+    /// Whether to look for devices on the local network at all.
+    local: bool,
     /// `None` when multicast isn't available; saved addresses still work then.
-    daemon: Option<ServiceDaemon>,
+    search: Mutex<Option<Search>>,
+    announcement: Mutex<Option<Announcement>>,
     peers: Peers,
-    joined: Instant,
+    joined: Mutex<Instant>,
     pub internet: Internet,
     pub server: Client,
+    door: Mutex<Option<Arc<Door>>>,
+    paused: AtomicBool,
 }
 
 /// A way to devices that aren't on this network.
@@ -57,18 +77,29 @@ impl Far {
 impl Network {
     /// Starts looking for devices in the background, and keeps doing so.
     pub fn join(config: &Config) -> Self {
-        let peers = Peers::default();
-        let daemon = Self::browse(peers.clone()).ok();
-        let internet = Internet::new(Self::uses_internet(config));
-        let server = Client::new(config.clone());
-        Self { daemon, peers, joined: Instant::now(), internet, server }
+        let network = Self::new(true, Internet::new(Self::uses_internet(config)), config);
+        network.search();
+        network
     }
 
     /// Ignores the local network.
     pub fn only(internet: Internet, config: &Config) -> Self {
         internet.switch(Self::uses_internet(config));
-        let server = Client::new(config.clone());
-        Self { daemon: None, peers: Peers::default(), joined: Instant::now(), internet, server }
+        Self::new(false, internet, config)
+    }
+
+    fn new(local: bool, internet: Internet, config: &Config) -> Self {
+        Self {
+            local,
+            search: Mutex::default(),
+            announcement: Mutex::default(),
+            peers: Peers::default(),
+            joined: Mutex::new(Instant::now()),
+            internet,
+            server: Client::new(config.clone()),
+            door: Mutex::default(),
+            paused: AtomicBool::new(false),
+        }
     }
 
     /// The public servers are only for devices that have no other.
@@ -78,6 +109,9 @@ impl Network {
 
     /// Follows changed settings.
     pub fn follow(&self, config: &Config) {
+        if self.paused.load(Ordering::Relaxed) {
+            return;
+        }
         self.internet.switch(Self::uses_internet(config));
         self.server.follow(config);
     }
@@ -93,47 +127,75 @@ impl Network {
         }
     }
 
-    fn browse(peers: Peers) -> Result<ServiceDaemon> {
-        let daemon = ServiceDaemon::new()?;
-        daemon.disable_interface(IfKind::IPv6)?;
-        let events = daemon.browse(SERVICE)?;
-        std::thread::spawn(move || {
-            while let Ok(event) = events.recv() {
-                let mut peers = peers.lock().unwrap();
-                match event {
-                    ServiceEvent::ServiceResolved(service) => {
-                        if let Some(peer) = read_peer(&service)
-                            && (peers.len() < MAX_PEERS || peers.contains_key(&peer.id))
-                        {
-                            peers.insert(peer.id, peer);
-                        }
-                    }
-                    ServiceEvent::ServiceRemoved(_, name) => {
-                        if let Some(id) = id_of(&name) {
-                            peers.remove(&id);
-                        }
-                    }
-                    _ => {}
-                }
+    fn search(&self) {
+        if self.local {
+            let search = Search::start(self.peers.clone()).ok();
+            if let (Some(search), Some(own)) = (&search, &*self.announcement.lock().unwrap()) {
+                let _ = search.announce(own);
             }
-        });
-        Ok(daemon)
+            *self.search.lock().unwrap() = search;
+        }
     }
 
     /// Shows this device to others on the network.
     pub fn announce(&self, id: DeviceId, name: &str, port: u16) -> Result<()> {
-        let Some(daemon) = &self.daemon else { return Ok(()) };
-        let instance = id.to_string();
-        let host = format!("{}.local.", instance.to_lowercase());
-        let details = [("name", crate::wire::short_name(name))];
-        let mut service =
-            ServiceInfo::new(SERVICE, &instance, &host, "", port, &details[..])?.enable_addr_auto();
-        // The ID is already unique, and must not be renamed.
-        service.set_requires_probe(false);
-        service.set_host_ttl(TTL)?;
-        service.set_other_ttl(TTL)?;
-        daemon.register(service)?;
-        Ok(())
+        self.show(Announcement { id, name: name.to_string(), port })
+    }
+
+    /// Shows this device under another name, if others can see it at all.
+    pub fn rename(&self, name: &str) -> Result<()> {
+        let own = self.announcement.lock().unwrap().clone();
+        match own {
+            Some(own) => self.show(Announcement { name: name.to_string(), ..own }),
+            None => Ok(()),
+        }
+    }
+
+    fn show(&self, own: Announcement) -> Result<()> {
+        *self.announcement.lock().unwrap() = Some(own.clone());
+        match &*self.search.lock().unwrap() {
+            Some(search) => search.announce(&own),
+            None => Ok(()),
+        }
+    }
+
+    pub(crate) fn enter_through(&self, door: Arc<Door>) {
+        *self.door.lock().unwrap() = Some(door);
+    }
+
+    /// Hangs up and disappears, until [`Self::resume`]. Phones freeze programs
+    /// in the background, and nobody should try to reach a frozen one.
+    pub fn pause(&self) {
+        if self.paused.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        if let Some(search) = self.search.lock().unwrap().take() {
+            search.leave();
+        }
+        self.peers.lock().unwrap().clear();
+        if let Some(door) = &*self.door.lock().unwrap() {
+            door.close();
+        }
+        self.internet.switch(false);
+        self.server.pause(true);
+    }
+
+    pub fn resume(&self, config: &Config) {
+        if !self.paused.swap(false, Ordering::Relaxed) {
+            return;
+        }
+        *self.joined.lock().unwrap() = Instant::now();
+        self.search();
+        if let Some(door) = &*self.door.lock().unwrap() {
+            door.open();
+        }
+        self.server.pause(false);
+        self.follow(config);
+    }
+
+    /// Whether the user doesn't let this program look for devices.
+    pub fn is_denied(&self) -> bool {
+        self.search.lock().unwrap().as_ref().is_some_and(Search::is_denied)
     }
 
     /// Every device around right now, by name. Includes this one if announced.
@@ -150,13 +212,18 @@ impl Network {
 
     /// How long ago the search started. Devices answer within a second or so.
     pub fn age(&self) -> Duration {
-        self.joined.elapsed()
+        self.joined.lock().unwrap().elapsed()
+    }
+
+    /// Whether every device nearby had enough time to answer.
+    pub fn looked_around(&self) -> bool {
+        !self.local || self.age() > Duration::from_secs(3)
     }
 
     /// Says goodbye, so other devices see this one leave right away.
     pub fn leave(&self) {
-        if let Some(done) = self.daemon.as_ref().and_then(|d| d.shutdown().ok()) {
-            let _ = done.recv_timeout(Duration::from_secs(1));
+        if let Some(search) = self.search.lock().unwrap().take() {
+            search.leave();
         }
         self.internet.leave();
         self.server.leave();
@@ -167,23 +234,6 @@ impl Drop for Network {
     fn drop(&mut self) {
         self.leave();
     }
-}
-
-fn read_peer(service: &ResolvedService) -> Option<Peer> {
-    let id = id_of(service.get_fullname())?;
-    let name = printable(service.get_property_val_str("name").unwrap_or_default());
-    let port = service.get_port();
-    let addresses =
-        service.get_addresses_v4().into_iter().map(|ip| SocketAddrV4::new(ip, port).into());
-    Some(Peer {
-        id,
-        name: if name.trim().is_empty() { id.to_string() } else { name },
-        addresses: addresses.collect(),
-    })
-}
-
-fn id_of(service: &str) -> Option<DeviceId> {
-    service.split('.').next()?.parse().ok()
 }
 
 /// Where other devices find this one, and whether that works from anywhere. It

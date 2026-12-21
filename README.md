@@ -2,10 +2,11 @@
 
 # QuickFS
 
-Send files of any size straight to your other devices. For macOS, Windows and Linux.
+Send files of any size straight to your other devices. For macOS, Windows, Linux
+and iPhone.
 
 QuickFS is a small window: pick a device, drop files on it, and they're on their way.
-There is also a command line version that does the same.
+There is also a command line version that does the same, and an [iPhone app](#on-an-iphone).
 
 - **No size limit.** Files go directly from disk to disk, so memory use stays the same
   whether you send a photo or a terabyte.
@@ -30,6 +31,11 @@ Download the file for your system from the
 | Linux | `quickfs-gui` | If you use a firewall, open TCP port 47820 and UDP port 5353 |
 
 `quickfs` is the command line version. Put it somewhere in your `PATH`.
+
+For the iPhone, there is `QuickFS-iphone.ipa`. It isn't signed, so you have to sign it with
+your own Apple account before an iPhone takes it, for example with
+[Sideloadly](https://sideloadly.io) or [AltStore](https://altstore.io). It needs iOS 16 or
+newer, and no special permissions from Apple.
 
 ## Use it
 
@@ -57,6 +63,23 @@ the connection to devices on other networks, and set up [your own server](#your-
 
 Other devices on the network can see your device's name and ID, but can't send you
 anything without your yes.
+
+### On an iPhone
+
+The app looks and works like the window. When you open it for the first time, allow it to
+find devices on your local network.
+
+- **To send**, select a device and choose **Photos** or **Files**. Photos and videos are sent
+  as they are, and nothing is converted. In other apps, share a file and choose
+  **Open in QuickFS**.
+- **What you receive** is under the icon with the tray, and in the Files app under
+  *On My iPhone → QuickFS*. To put a photo into your library, open it there, tap the share
+  button and choose **Save Image**.
+
+iOS stops apps soon after you leave them. So keep QuickFS open until everything is sent, and
+open it to receive. With [your own server](#your-own-server) you don't have to think about
+that as much: files sent to your iPhone wait there until you open QuickFS the next time. An
+iPhone can't be the server itself.
 
 ### Command line
 
@@ -156,7 +179,11 @@ For just the command line version, which needs none of that:
 cargo build --release --no-default-features
 ```
 
-`cargo test` runs the tests. Pushing a tag such as `v0.1.0` builds QuickFS for every
+For the iPhone app, you need a Mac with Xcode 26 and Rust. `ios/build.sh` builds the unsigned
+`out/QuickFS-iphone.ipa`, and `ios/test.sh` tries the app out in a simulator. You can also open
+`ios/QuickFS.xcodeproj` in Xcode, choose your team, and run it on your iPhone.
+
+`cargo test --workspace` runs the tests. Pushing a tag such as `v0.1.0` builds QuickFS for every
 system and publishes a release.
 
 [PROTOCOL.md](PROTOCOL.md) describes how devices talk to each other, for anyone writing

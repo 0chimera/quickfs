@@ -215,8 +215,13 @@ pub fn connect(
                 _ => {}
             }
         }
-        // A server knows who is online, so there's nothing left to wait for.
-        if far_away == Some(false) && running.get() == 0 && network.server.is_on() {
+        // A server knows who is online, so there's only the local network left to
+        // wait for. Devices there may be unknown to the server, or it's down.
+        if far_away == Some(false)
+            && running.get() == 0
+            && network.server.is_on()
+            && network.looked_around()
+        {
             break;
         }
         if started.elapsed() > CONNECT_TIMEOUT && far_away != Some(true) {
@@ -261,7 +266,43 @@ pub(crate) fn dial(addresses: &[SocketAddr]) -> Result<TcpStream> {
 
 pub(crate) fn resolve(address: &str) -> Vec<SocketAddr> {
     let found = address.to_socket_addrs().or_else(|_| (address, DEFAULT_PORT).to_socket_addrs());
-    found.map(Iterator::collect).unwrap_or_default()
+    let found: Vec<_> = found.map(Iterator::collect).unwrap_or_default();
+    #[cfg(target_vendor = "apple")]
+    let found = [found.clone(), found.into_iter().filter_map(translated).collect()].concat();
+    found
+}
+
+/// How to reach a public IPv4 address from a mobile network that only has IPv6.
+/// `None` in all other networks. For names, the system does this by itself.
+#[cfg(target_vendor = "apple")]
+fn translated(address: SocketAddr) -> Option<SocketAddr> {
+    use std::net::Ipv6Addr;
+    let SocketAddr::V4(v4) = address else { return None };
+    let host = std::ffi::CString::new(v4.ip().to_string()).ok()?;
+    // SAFETY: all zeros is how these start out.
+    let mut hints: libc::addrinfo = unsafe { std::mem::zeroed() };
+    hints.ai_family = libc::AF_UNSPEC;
+    hints.ai_socktype = libc::SOCK_STREAM;
+    let mut first = std::ptr::null_mut();
+    // SAFETY: the list is only read before it is freed, and an address of that
+    // family is a `sockaddr_in6`.
+    unsafe {
+        if libc::getaddrinfo(host.as_ptr(), std::ptr::null(), &hints, &mut first) != 0 {
+            return None;
+        }
+        let mut found = None;
+        let mut entry = first;
+        while let Some(info) = entry.as_ref() {
+            if info.ai_family == libc::AF_INET6 && !info.ai_addr.is_null() {
+                let address = info.ai_addr.cast::<libc::sockaddr_in6>().read_unaligned();
+                let ip = Ipv6Addr::from(address.sin6_addr.s6_addr);
+                found = found.or(Some(SocketAddr::from((ip, v4.port()))));
+            }
+            entry = info.ai_next;
+        }
+        libc::freeaddrinfo(first);
+        found
+    }
 }
 
 /// Lists everything to send. Folders come before what's in them.

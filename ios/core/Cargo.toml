@@ -1,0 +1,15 @@
+[package]
+name = "quickfs-ios"
+version = "0.0.0"
+edition = "2024"
+description = "What the iPhone app uses of QuickFS, for Swift"
+publish = false
+
+[lib]
+name = "quickfs_ios"
+crate-type = ["staticlib"]
+
+[dependencies]
+quickfs = { path = "../..", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

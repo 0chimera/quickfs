@@ -1,13 +1,13 @@
 //! Where things are in the window, and what they look like.
 
 use crate::draw::*;
-use crate::state::{App, Entry, Field, NodeKind, OutcomeKind, Page, Question, Reach, Row, Sending};
+use crate::state::{App, Field, Page};
 use fltk::draw;
 use fltk::prelude::*;
 use quickfs::client::Status;
 use quickfs::config::Role;
-use quickfs::human_bytes;
 use quickfs::letters::LetterId;
+use quickfs::model::{Entry, NodeKind, OutcomeKind, Question, Reach, Row, Sending};
 use quickfs::receive::Wants;
 
 pub const WIDTH: i32 = 320;
@@ -324,16 +324,13 @@ impl App {
                 switch(internet.x + internet.w - 38, internet.y + 3, on, theme);
 
                 text("Own server", TEXT, 13, theme.muted, server.x, title);
-                let (status, color) = match &self.server {
-                    _ if self.config.server.is_none() => ("Not used".to_string(), theme.muted),
-                    Status::Off => ("Off".to_string(), theme.muted),
-                    Status::Connecting => ("Connecting".to_string(), theme.muted),
-                    Status::Waiting => ("Waiting for a yes there".to_string(), theme.muted),
-                    Status::Refused => ("It said no".to_string(), theme.bad),
-                    Status::Failed(reason) => (reason.clone(), theme.bad),
-                    Status::Connected(name) => (format!("Connected to {name}"), theme.good_text),
+                let color = match &self.server {
+                    _ if self.config.server.is_none() => theme.muted,
+                    Status::Refused | Status::Failed(_) => theme.bad,
+                    Status::Connected(_) => theme.good_text,
+                    _ => theme.muted,
                 };
-                let status = fit(&status, TEXT, 13, server.w - 90);
+                let status = fit(&self.server_line(), TEXT, 13, server.w - 90);
                 text_right(&status, TEXT, 13, color, server.x + server.w, title);
                 if self.editing != Some(Field::Server) {
                     let address = self.config.server.as_ref().map(|server| &server.address);
@@ -448,16 +445,9 @@ impl App {
         }
 
         let hidden = self.nodes.len() - places.len();
-        let line = match &self.server {
-            _ if hidden > 0 => format!("And {hidden} more"),
-            _ if self.nodes.len() == 1 => "Add a device, and it shows up here".into(),
-            Status::Connected(_) => "Connected through your server".into(),
-            Status::Off if self.config.internet => "Devices talk directly, without a server".into(),
-            Status::Off => "Only devices on this network can be reached".into(),
-            Status::Waiting => "Someone at the server has to say yes first".into(),
-            Status::Refused => "The server said no".into(),
-            Status::Connecting => "Connecting to the server".into(),
-            Status::Failed(reason) => reason.clone(),
+        let line = match hidden {
+            0 => self.network_line(),
+            _ => format!("And {hidden} more"),
         };
         let area = Area { x: 0, y: 0, w, h: 0 };
         let line = fit(&line, TEXT, 12, w - 2 * MARGIN);
@@ -684,40 +674,11 @@ impl App {
         button("Cancel", &layout.button, false, theme);
     }
 
-    /// "112 MB/s, 3 min left"
-    fn pace(&self, sending: &Sending) -> String {
-        let seconds = sending.started.map_or(0.0, |t| t.elapsed().as_secs_f64());
-        if seconds < 1.0 {
-            return format!("{} of {}", human_bytes(sending.done), human_bytes(sending.total));
-        }
-        let speed = sending.done as f64 / seconds;
-        let left = ((sending.total - sending.done) as f64 / speed.max(1.0)) as u64;
-        let left = match left {
-            0..60 => format!("{left} sec left"),
-            60..3600 => format!("{} min left", left.div_ceil(60)),
-            _ => format!("{:.1} h left", left as f64 / 3600.0),
-        };
-        let more = match self.waiting.len() {
-            0 => String::new(),
-            n => format!(", {n} waiting"),
-        };
-        format!("{}/s, {left}{more}", human_bytes(speed as u64))
-    }
-
     fn paint_footer(&self, area: &Area) {
         let theme = &self.theme;
         let y = area.y + 21;
-        if !self.incoming.is_empty() {
-            // Several at once share one bar.
-            let sum = |of: fn(&crate::state::Incoming) -> u64| -> u64 {
-                self.incoming.values().map(of).fold(0, u64::saturating_add)
-            };
-            let part = sum(|i| i.done) as f64 / sum(|i| i.total).max(1) as f64;
-            let line = match self.incoming.values().next() {
-                Some(only) if self.incoming.len() == 1 => format!("Receiving from {}", only.from),
-                _ => format!("Receiving {} transfers", self.incoming.len()),
-            };
-            let percent = format!("{}%", (part.min(1.0) * 100.0) as u32);
+        if let Some((line, part)) = self.receiving() {
+            let percent = format!("{}%", (part * 100.0) as u32);
             let button = text_right(&percent, BOLD, 13, theme.ink, area.x + area.w, y);
             let line = fit(&line, TEXT, 13, area.w - button - 12);
             text(&line, TEXT, 13, theme.ink, area.x, y);

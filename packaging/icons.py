@@ -17,8 +17,9 @@ def coverage(distance, pixel):
     return min(1.0, max(0.0, 0.5 - distance / pixel))
 
 
-def draw(size, margin):
-    """A white Q on a red rounded square. Shapes are in a 0..1 space."""
+def draw(size, margin, transparent=True):
+    """A white Q on a red rounded square, or one that fills the whole image if
+    that can't be transparent. Shapes are in a 0..1 space."""
     pixel = 1 / size
     half, radius = 0.5 - margin, (1 - 2 * margin) * 0.22
     scale = 1 - 2 * margin
@@ -37,16 +38,17 @@ def draw(size, margin):
             tail = math.hypot(u - 0.08 - 0.14 * along, v - 0.08 - 0.14 * along) - 0.042
             ink = coverage(min(ring, tail) * scale, pixel)
             line += bytes(round(a + (b - a) * ink) for a, b in zip(RED, WHITE))
-            line.append(round(255 * coverage(square, pixel)))
+            if transparent:
+                line.append(round(255 * coverage(square, pixel)))
         rows.append(bytes(line))
-    return png(size, b"".join(rows))
+    return png(size, b"".join(rows), transparent)
 
 
-def png(size, raw):
+def png(size, raw, transparent):
     def chunk(kind, data):
         return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
 
-    header = struct.pack(">IIBBBBB", size, size, 8, 6, 0, 0, 0)
+    header = struct.pack(">IIBBBBB", size, size, 8, 6 if transparent else 2, 0, 0, 0)
     return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(raw, 9)) + chunk(b"IEND", b"")
 
 
@@ -74,3 +76,6 @@ for kind, size in kinds:
     data = draw(size, 0.1)
     entries += kind + struct.pack(">I", len(data) + 8) + data
 write("assets/icon.icns", b"icns" + struct.pack(">I", len(entries) + 8) + entries)
+
+# iPhones round the corners themselves.
+write("ios/App/Assets.xcassets/AppIcon.appiconset/icon.png", draw(1024, 0, transparent=False))

@@ -1,6 +1,6 @@
 # QuickFS protocol, version 2
 
-Everything another app, such as one for a phone, needs in order to talk to QuickFS.
+Everything another app needs in order to talk to QuickFS.
 All numbers are big-endian. All text is UTF-8.
 
 ## Device ID
@@ -29,7 +29,8 @@ Devices on other networks are found [by their ID alone](#over-the-internet), or
 [through a server](#servers) if one is set.
 
 On iOS this works with `NWBrowser` (use `bonjourWithTXTRecord` to get the names) and
-`NWListener`, and needs no multicast entitlement. List `_quickfs._tcp` under
+`NWListener`, or with the functions in `dns_sd.h` as in the iPhone app here
+([bonjour.rs](src/discovery/bonjour.rs)). That needs no multicast entitlement. List `_quickfs._tcp` under
 `NSBonjourServices` in the app's `Info.plist`.
 
 ## Connecting

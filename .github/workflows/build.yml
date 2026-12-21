@@ -12,7 +12,6 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  MACOSX_DEPLOYMENT_TARGET: "11.0"
 
 jobs:
   build:
@@ -27,6 +26,8 @@ jobs:
           - { name: windows-x86_64, os: windows-2022 }
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
     steps:
       - uses: actions/checkout@v7
 
@@ -59,6 +60,13 @@ jobs:
 
       - name: Lint
         run: cargo clippy --release --locked --all-targets -- -D warnings
+
+      # What the iPhone app shares with the others also runs here, for less.
+      - name: Test and lint the core of the iPhone app
+        if: runner.os == 'Linux'
+        run: |
+          cargo test --release --locked -p quickfs-ios
+          cargo clippy --release --locked -p quickfs-ios --all-targets -- -D warnings
 
       - name: Build
         if: runner.os != 'macOS'
@@ -126,9 +134,53 @@ jobs:
           path: out/*
           if-no-files-found: error
 
+  iphone:
+    name: iphone
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+            !target/ios*
+          key: iphone-app-${{ hashFiles('Cargo.lock') }}
+
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+
+      - name: Build
+        run: ios/build.sh
+
+      # Whoever installs it has to sign it. This finds out whether that works.
+      - name: Sign a copy
+        run: |
+          unzip -q out/QuickFS-iphone.ipa -d "$RUNNER_TEMP/signed"
+          codesign --force --sign - "$RUNNER_TEMP/signed/Payload/QuickFS.app"
+          codesign --verify --strict --verbose "$RUNNER_TEMP/signed/Payload/QuickFS.app"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: QuickFS-iphone
+          path: out/*
+          if-no-files-found: error
+
+      # Takes long, and Macs are expensive here, so only when asked to.
+      - name: Use it in the simulator
+        if: github.event_name == 'workflow_dispatch'
+        timeout-minutes: 15
+        run: ios/test.sh
+      - uses: actions/upload-artifact@v7
+        if: always() && github.event_name == 'workflow_dispatch'
+        with:
+          name: iphone-screenshots
+          path: out/shots
+
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: build
+    needs: [build, iphone]
     runs-on: ubuntu-latest
     permissions:
       contents: write

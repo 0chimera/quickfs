@@ -262,6 +262,28 @@ fn files_wait_for_offline_devices() {
     assert!(one.events.try_recv().is_err());
 }
 
+/// Like a phone does when its app isn't open.
+#[test]
+fn files_wait_for_paused_devices() {
+    let world = World::new("asleep");
+    let (one, two) = (world.device("One"), world.device("Two"));
+    two.allow(one.id, "One").unwrap();
+    let _server = online(&world.server);
+    let (one, phone) = (online(&one).connected(), online(&two).connected());
+
+    phone.network.pause();
+    phone.network.follow(&two);
+    let is_online = |id| one.network.server.view().members.iter().any(|m| m.id == id && m.online);
+    wait("leaving", || !is_online(two.id));
+    let sent = send(&one.config, &two, &world.file("a.txt", b"later")).unwrap();
+    assert!(sent.pending);
+    assert!(phone.events.try_recv().is_err());
+
+    phone.network.resume(&two);
+    assert_eq!(phone.received(), b"later");
+    assert!(one.settled().1);
+}
+
 #[test]
 fn letters_need_a_yes_as_well() {
     let world = World::new("letters");

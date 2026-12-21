@@ -129,6 +129,12 @@ impl Config {
         }
     }
 
+    /// What other devices see this one as. That may have changed since this
+    /// program started.
+    pub fn current_name(&self) -> String {
+        self.latest().name
+    }
+
     fn apply(&mut self, key: &str, value: &str) -> Result<()> {
         match key {
             "name" if !value.is_empty() => self.name = printable(value),

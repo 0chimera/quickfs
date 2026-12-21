@@ -1,0 +1,316 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 77;
+	objects = {
+
+/* Files */
+		51F5000000000000000000A5 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		51F5000000000000000000A6 /* quickfs.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = quickfs.h; sourceTree = "<group>"; };
+		51F5000000000000000000A7 /* QuickFS.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = QuickFS.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		51F5000000000000000000A8 /* UITests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = UITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		51F5000000000000000000A3 /* App */ = {isa = PBXFileSystemSynchronizedRootGroup; path = App; sourceTree = "<group>"; };
+		51F5000000000000000000A4 /* UITests */ = {isa = PBXFileSystemSynchronizedRootGroup; path = UITests; sourceTree = "<group>"; };
+		51F5000000000000000000A1 = {
+			isa = PBXGroup;
+			children = (
+				51F5000000000000000000A3 /* App */,
+				51F5000000000000000000A4 /* UITests */,
+				51F5000000000000000000A5 /* Info.plist */,
+				51F5000000000000000000A6 /* quickfs.h */,
+				51F5000000000000000000A2 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		51F5000000000000000000A2 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				51F5000000000000000000A7 /* QuickFS.app */,
+				51F5000000000000000000A8 /* UITests.xctest */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+
+/* Build phases */
+		51F5000000000000000000C0 /* Build the core */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			name = "Build the core";
+			outputPaths = (
+				"$(BUILT_PRODUCTS_DIR)/libquickfs_ios.a",
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "exec \"$SRCROOT/core.sh\"\n";
+		};
+		51F5000000000000000000C1 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		51F5000000000000000000C2 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		51F5000000000000000000C3 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		51F5000000000000000000C4 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		51F5000000000000000000C5 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+
+/* Targets */
+		51F5000000000000000000B0 /* QuickFS */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 51F5000000000000000000E1 /* Build configurations of QuickFS */;
+			buildPhases = (
+				51F5000000000000000000C0 /* Build the core */,
+				51F5000000000000000000C1 /* Sources */,
+				51F5000000000000000000C2 /* Frameworks */,
+				51F5000000000000000000C3 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			fileSystemSynchronizedGroups = (
+				51F5000000000000000000A3 /* App */,
+			);
+			name = QuickFS;
+			productName = QuickFS;
+			productReference = 51F5000000000000000000A7 /* QuickFS.app */;
+			productType = "com.apple.product-type.application";
+		};
+		51F5000000000000000000B1 /* UITests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 51F5000000000000000000E2 /* Build configurations of UITests */;
+			buildPhases = (
+				51F5000000000000000000C4 /* Sources */,
+				51F5000000000000000000C5 /* Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				51F5000000000000000000D0 /* QuickFS */,
+			);
+			fileSystemSynchronizedGroups = (
+				51F5000000000000000000A4 /* UITests */,
+			);
+			name = UITests;
+			productName = UITests;
+			productReference = 51F5000000000000000000A8 /* UITests.xctest */;
+			productType = "com.apple.product-type.bundle.ui-testing";
+		};
+		51F5000000000000000000D0 /* QuickFS */ = {
+			isa = PBXTargetDependency;
+			target = 51F5000000000000000000B0 /* QuickFS */;
+			targetProxy = 51F5000000000000000000D1 /* QuickFS */;
+		};
+		51F5000000000000000000D1 /* QuickFS */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 51F5000000000000000000A0 /* Project */;
+			proxyType = 1;
+			remoteGlobalIDString = 51F5000000000000000000B0;
+			remoteInfo = QuickFS;
+		};
+
+/* Project */
+		51F5000000000000000000A0 /* Project */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = 1;
+				LastUpgradeCheck = 2600;
+				TargetAttributes = {
+					51F5000000000000000000B1 = {
+						TestTargetID = 51F5000000000000000000B0;
+					};
+				};
+			};
+			buildConfigurationList = 51F5000000000000000000E0 /* Build configurations of the project */;
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				en,
+				Base,
+			);
+			mainGroup = 51F5000000000000000000A1;
+			minimizedProjectReferenceProxies = 1;
+			preferredProjectObjectVersion = 77;
+			productRefGroup = 51F5000000000000000000A2 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				51F5000000000000000000B0 /* QuickFS */,
+				51F5000000000000000000B1 /* UITests */,
+			);
+		};
+
+/* Build settings */
+		51F5000000000000000000F0 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				ARCHS = arm64;
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CODE_SIGN_STYLE = Automatic;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				IPHONEOS_DEPLOYMENT_TARGET = 16.0;
+				MARKETING_VERSION = 0.5.0;
+				ONLY_ACTIVE_ARCH = YES;
+				SDKROOT = iphoneos;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Debug;
+		};
+		51F5000000000000000000F1 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				ARCHS = arm64;
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CODE_SIGN_STYLE = Automatic;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				DEPLOYMENT_POSTPROCESSING = YES;
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
+				IPHONEOS_DEPLOYMENT_TARGET = 16.0;
+				MARKETING_VERSION = 0.5.0;
+				SDKROOT = iphoneos;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = 1;
+				VALIDATE_PRODUCT = YES;
+			};
+			name = Release;
+		};
+		51F5000000000000000000F2 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				INFOPLIST_FILE = Info.plist;
+				LIBRARY_SEARCH_PATHS = "$(BUILT_PRODUCTS_DIR)";
+				OTHER_LDFLAGS = (
+					"-lquickfs_ios",
+					"-lresolv",
+					"-framework",
+					Network,
+					"-framework",
+					Security,
+					"-framework",
+					SystemConfiguration,
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = app.quickfs.ios;
+				PRODUCT_NAME = QuickFS;
+				SWIFT_OBJC_BRIDGING_HEADER = quickfs.h;
+			};
+			name = Debug;
+		};
+		51F5000000000000000000F3 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				INFOPLIST_FILE = Info.plist;
+				LIBRARY_SEARCH_PATHS = "$(BUILT_PRODUCTS_DIR)";
+				OTHER_LDFLAGS = (
+					"-lquickfs_ios",
+					"-lresolv",
+					"-framework",
+					Network,
+					"-framework",
+					Security,
+					"-framework",
+					SystemConfiguration,
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = app.quickfs.ios;
+				PRODUCT_NAME = QuickFS;
+				SWIFT_OBJC_BRIDGING_HEADER = quickfs.h;
+			};
+			name = Release;
+		};
+		51F5000000000000000000F4 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				GENERATE_INFOPLIST_FILE = YES;
+				PRODUCT_BUNDLE_IDENTIFIER = app.quickfs.ios.tests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				TEST_TARGET_NAME = QuickFS;
+			};
+			name = Debug;
+		};
+		51F5000000000000000000F5 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				GENERATE_INFOPLIST_FILE = YES;
+				PRODUCT_BUNDLE_IDENTIFIER = app.quickfs.ios.tests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				TEST_TARGET_NAME = QuickFS;
+			};
+			name = Release;
+		};
+		51F5000000000000000000E0 /* Build configurations of the project */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				51F5000000000000000000F0 /* Debug */,
+				51F5000000000000000000F1 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		51F5000000000000000000E1 /* Build configurations of QuickFS */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				51F5000000000000000000F2 /* Debug */,
+				51F5000000000000000000F3 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		51F5000000000000000000E2 /* Build configurations of UITests */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				51F5000000000000000000F4 /* Debug */,
+				51F5000000000000000000F5 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+	};
+	rootObject = 51F5000000000000000000A0 /* Project */;
+}

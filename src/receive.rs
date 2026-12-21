@@ -19,10 +19,10 @@ use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{ErrorKind, Write};
-use std::net::{Ipv4Addr, TcpListener};
+use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_CONNECTIONS: usize = 256;
@@ -87,7 +87,12 @@ pub type Handler = Arc<dyn Fn(u64, Event) + Send + Sync>;
 /// Starts accepting files in the background and announces this device.
 /// Fails if another QuickFS is already doing that.
 pub fn start(config: Config, network: &Network, handler: Handler) -> Result<()> {
-    let listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, config.port)).map_err(|e| {
+    let bind = |port| TcpListener::bind((Ipv4Addr::UNSPECIFIED, port));
+    let listener = bind(config.port).or_else(|e| {
+        // There it's another app, and devices nearby learn the port anyway.
+        if cfg!(target_os = "ios") { bind(0) } else { Err(e) }
+    });
+    let listener = listener.map_err(|e| {
         if e.kind() == ErrorKind::AddrInUse {
             "QuickFS is already running on this device".into()
         } else {
@@ -97,7 +102,8 @@ pub fn start(config: Config, network: &Network, handler: Handler) -> Result<()> 
     // Holding the port means no transfer is running, so these are left over
     // from a crash.
     remove_leftovers(&config.latest().downloads);
-    network.announce(config.id, &config.name, config.port)?;
+    let port = listener.local_addr()?.port();
+    network.announce(config.id, &config.current_name(), port)?;
 
     let config = Arc::new(config);
     let id = config.id;
@@ -140,16 +146,87 @@ pub fn start(config: Config, network: &Network, handler: Handler) -> Result<()> 
         let welcome = welcome.clone();
         Arc::new(move |stream| welcome(stream.into()))
     });
-    std::thread::spawn(move || {
-        for stream in listener.incoming() {
-            match stream {
-                Ok(stream) => welcome(stream.into()),
-                // Usually out of file descriptors. Don't spin on it.
-                Err(_) => std::thread::sleep(Duration::from_millis(100)),
+    let door = Arc::new(Door {
+        port,
+        state: Mutex::new(DoorState { open: true, listening: true }),
+        changed: Condvar::new(),
+    });
+    network.enter_through(door.clone());
+    std::thread::spawn(move || door.listen(listener, |stream| welcome(stream.into())));
+    Ok(())
+}
+
+/// Where devices on the same network come in. It can be closed for a while.
+pub(crate) struct Door {
+    port: u16,
+    state: Mutex<DoorState>,
+    changed: Condvar,
+}
+
+struct DoorState {
+    open: bool,
+    /// Whether the port is taken.
+    listening: bool,
+}
+
+impl Door {
+    pub fn open(&self) {
+        self.state.lock().unwrap().open = true;
+        self.changed.notify_all();
+    }
+
+    /// Returns once the port is free, unless that takes unusually long.
+    pub fn close(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.open = false;
+        if state.listening {
+            // There is no other way to interrupt waiting for a connection.
+            let _ = TcpStream::connect((Ipv4Addr::LOCALHOST, self.port));
+            let left = |state: &mut DoorState| state.listening;
+            drop(self.changed.wait_timeout_while(state, Duration::from_secs(1), left));
+        }
+    }
+
+    fn is_open(&self) -> bool {
+        self.state.lock().unwrap().open
+    }
+
+    fn listen(&self, mut listener: TcpListener, welcome: impl Fn(TcpStream)) {
+        loop {
+            loop {
+                let stream = listener.accept();
+                if !self.is_open() {
+                    break;
+                }
+                match stream {
+                    Ok((stream, _)) => welcome(stream),
+                    // Usually out of file descriptors. Don't spin on it.
+                    Err(_) => std::thread::sleep(Duration::from_millis(100)),
+                }
+            }
+            drop(listener);
+            self.state.lock().unwrap().listening = false;
+            self.changed.notify_all();
+            listener = self.reopen();
+        }
+    }
+
+    /// Waits until the door should be open again, and until the port is free.
+    fn reopen(&self) -> TcpListener {
+        let mut state = self.state.lock().unwrap();
+        loop {
+            state = self.changed.wait_while(state, |state| !state.open).unwrap();
+            match TcpListener::bind((Ipv4Addr::UNSPECIFIED, self.port)) {
+                Ok(listener) => {
+                    state.listening = true;
+                    return listener;
+                }
+                Err(_) => {
+                    state = self.changed.wait_timeout(state, Duration::from_secs(1)).unwrap().0;
+                }
             }
         }
-    });
-    Ok(())
+    }
 }
 
 struct Slot(Arc<AtomicUsize>);

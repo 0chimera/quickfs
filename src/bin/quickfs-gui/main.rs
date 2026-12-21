@@ -13,17 +13,13 @@ use fltk::prelude::*;
 use fltk::{dialog, frame, input, window};
 use paint::{HEIGHT, Hit, WIDTH};
 use quickfs::config::{Config, Role};
-use quickfs::discovery::Network;
-use quickfs::receive::{self, Event};
+use quickfs::model::{Action, Model, Row};
 use quickfs::send;
-use state::{Action, App, Field, Message, Page, Row, Throttle, post, watch, work};
+use state::{App, Field, Page};
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::channel;
-use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 fn main() {
@@ -43,38 +39,9 @@ fn main() {
         }
     };
 
-    let network = Arc::new(Network::join(&config));
-    let (messages, inbox) = channel();
-    let (jobs, queue) = channel();
-    let cancel = Arc::new(AtomicBool::new(false));
-    {
-        let (config, network) = (config.clone(), network.clone());
-        let (cancel, messages) = (cancel.clone(), messages.clone());
-        std::thread::spawn(move || work(queue, config, network, cancel, messages));
-    }
-    let recheck = Arc::new(AtomicBool::new(false));
-    {
-        let (config, network) = (config.clone(), network.clone());
-        let (recheck, messages) = (recheck.clone(), messages.clone());
-        std::thread::spawn(move || watch(config, network, recheck, messages));
-    }
-    let receiving = {
-        let messages = messages.clone();
-        let throttle = Mutex::new(Throttle::default());
-        let handler = move |transfer, event| {
-            if matches!(event, Event::Progress { .. }) && !throttle.lock().unwrap().ready() {
-                return;
-            }
-            post(&messages, Message::Incoming(transfer, event));
-        };
-        receive::start(config.clone(), &network, Arc::new(handler))
-    };
-
-    let mut state = App::new(config, network.clone(), messages, jobs, cancel, recheck);
-    if let Err(e) = receiving {
-        state.warn(format!("Can't receive: {e}"));
-    }
-    let state = Rc::new(RefCell::new(state));
+    let model = Model::start(config, app::awake);
+    let network = model.network.clone();
+    let state = Rc::new(RefCell::new(App::new(model)));
 
     let mut window = window::Window::default().with_size(WIDTH, HEIGHT).with_label("QuickFS");
     window.set_xclass("quickfs");
@@ -125,7 +92,7 @@ fn main() {
     app::add_timeout3(1.0, {
         let (state, canvas) = (state.clone(), canvas.clone());
         move |handle| {
-            if state.borrow_mut().refresh() {
+            if state.borrow_mut().change(Model::refresh) {
                 repaint(&canvas);
             }
             app::repeat_timeout3(1.0, handle);
@@ -134,14 +101,12 @@ fn main() {
 
     while app.wait() {
         let mut changed = false;
-        while let Ok(message) = inbox.try_recv() {
-            let question = matches!(message, Message::Incoming(_, Event::Asked { .. }));
-            state.borrow_mut().receive(message);
+        loop {
+            let Some(message) = state.borrow().next() else { break };
             changed = true;
-            if question {
+            if state.borrow_mut().receive(message) {
                 // Someone is waiting for an answer, so come to the front.
                 entry.hide();
-                state.borrow_mut().editing = None;
                 window.show();
             }
         }
@@ -196,19 +161,19 @@ fn style_entry(entry: &mut input::Input, state: &Rc<RefCell<App>>) {
         let mut app = state.borrow_mut();
         let typed = entry.value();
         let result = match app.editing {
-            Some(Field::Server) if key != Key::Escape => app.set_server(&typed),
+            Some(Field::Server) if key != Key::Escape => {
+                app.change(|model| model.set_server(&typed))
+            }
             Some(Field::DeviceId) if key != Key::Escape && !typed.trim().is_empty() => {
-                app.add_typed(&typed)
+                app.change(|model| model.add_typed(&typed))
             }
-            _ => {
-                app.editing = None;
-                Ok(())
-            }
+            _ => Ok(()),
         };
-        if let Err(e) = result {
-            app.warn(e.to_string());
+        let done = result.is_ok();
+        match result {
+            Ok(()) => app.editing = None,
+            Err(e) => app.change(|model| model.warn(e.to_string())),
         }
-        let done = app.editing.is_none();
         // Hiding moves the focus, which calls `handle` below.
         drop(app);
         if done {
@@ -320,7 +285,8 @@ fn handle(
         Ui::DndRelease => app.device().is_some(),
         Ui::Paste => {
             app.dragging = false;
-            app.send(send::dropped_paths(&app::event_text()));
+            let paths = send::dropped_paths(&app::event_text());
+            app.change(|model| model.send(paths));
             repaint(canvas);
             true
         }
@@ -343,7 +309,7 @@ fn click(canvas: &frame::Frame, hit: Hit, state: &Rc<RefCell<App>>, entry: &mut 
         Hit::Row(row) => {
             let mut app = state.borrow_mut();
             match app.rows[row].clone() {
-                Row::Found { device, .. } => app.ask(device, false),
+                Row::Found { device, .. } => app.change(|model| model.ask(device, false)),
                 _ => app.select(row),
             }
         }
@@ -365,27 +331,26 @@ fn click(canvas: &frame::Frame, hit: Hit, state: &Rc<RefCell<App>>, entry: &mut 
                 }
             }
         }
-        Hit::Role(role) => state.borrow_mut().set_role(role),
-        Hit::TakeBack(letter) => state.borrow_mut().take_back(letter),
+        Hit::Role(role) => state.borrow_mut().change(|model| model.set_role(role)),
+        Hit::TakeBack(letter) => state.borrow_mut().change(|model| model.take_back(letter)),
         Hit::Drop => {
             let paths = choose(dialog::NativeFileChooserType::BrowseMultiFile, None);
             if !paths.is_empty() {
-                state.borrow_mut().send(paths);
+                state.borrow_mut().change(|model| model.send(paths));
             }
         }
-        Hit::CancelSending => state.borrow().cancel.store(true, Ordering::Relaxed),
-        Hit::CancelAsking => {
-            if let Some(asking) = &state.borrow().asking {
-                asking.cancel.store(true, Ordering::Relaxed);
-            }
-        }
-        Hit::Yes => state.borrow_mut().answer(true),
-        Hit::No => state.borrow_mut().answer(false),
+        Hit::CancelSending => state.borrow().cancel_sending(),
+        Hit::CancelAsking => state.borrow().cancel_asking(),
+        Hit::Yes => state.borrow_mut().change(|model| model.answer(true)),
+        Hit::No => state.borrow_mut().change(|model| model.answer(false)),
         Hit::Notice => {
-            let action = state.borrow_mut().notice.take().and_then(|notice| notice.action);
+            let notice = state.borrow_mut().change(|model| model.notice.take());
+            let action = notice.and_then(|notice| notice.action);
             match action {
                 Some((_, Action::Reveal(path))) => reveal(path),
-                Some((_, Action::Restore(device))) => state.borrow_mut().restore(device),
+                Some((_, Action::Restore(device))) => {
+                    state.borrow_mut().change(|model| model.restore(device));
+                }
                 None => {}
             }
         }
@@ -393,11 +358,11 @@ fn click(canvas: &frame::Frame, hit: Hit, state: &Rc<RefCell<App>>, entry: &mut 
             let current = state.borrow().config.downloads.clone();
             let kind = dialog::NativeFileChooserType::BrowseSaveDir;
             if let Some(folder) = choose(kind, Some(&current)).first() {
-                state.borrow_mut().set_folder(folder);
+                state.borrow_mut().change(|model| model.set_folder(folder));
             }
         }
-        Hit::Internet => state.borrow_mut().toggle_internet(),
-        Hit::RemoveEntry(index) => state.borrow_mut().remove_entry(index),
+        Hit::Internet => state.borrow_mut().change(Model::toggle_internet),
+        Hit::RemoveEntry(index) => state.borrow_mut().revoke(index),
     }
     repaint(canvas);
 }

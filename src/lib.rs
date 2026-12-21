@@ -8,6 +8,7 @@ pub mod discovery;
 pub mod id;
 pub mod internet;
 pub mod letters;
+pub mod model;
 pub mod receive;
 pub mod send;
 pub mod server;

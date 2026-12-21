@@ -269,7 +269,7 @@ impl Server {
             let online = self.online.lock().unwrap();
             let seen =
                 |m: Member| Seen { online: online.contains_key(&m.id), id: m.id, name: m.name };
-            let me = Seen { id: self.config.id, name: self.config.name.clone(), online: true };
+            let me = Seen { id: self.config.id, name: self.config.current_name(), online: true };
             std::iter::once(me).chain(members.into_iter().map(seen)).collect()
         };
         let letters = self.letters.list();

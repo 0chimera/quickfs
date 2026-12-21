@@ -1,9 +1,12 @@
 [package]
 name = "quickfs"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 rust-version = "1.91"
 description = "Send files of any size straight to another device"
+
+[workspace]
+members = ["ios/core"]
 
 [features]
 default = ["gui"]
@@ -29,11 +32,17 @@ snow = { version = "0.10", default-features = false, features = ["default-resolv
 sha2 = "0.11"
 iroh = { version = "1.7", default-features = false, features = ["tls-ring", "portmapper"] }
 tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "sync", "time"] }
-mdns-sd = { version = "0.23", default-features = false }
 dirs = "7"
 getrandom = "0.4"
 gethostname = "1"
 fltk = { version = "1.5", optional = true }
+
+# iPhones don't let programs speak mDNS themselves, but do it for them.
+[target.'cfg(not(target_os = "ios"))'.dependencies]
+mdns-sd = { version = "0.23", default-features = false }
+
+[target.'cfg(target_vendor = "apple")'.dependencies]
+libc = "0.2"
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = { version = "0.1", default-features = false }

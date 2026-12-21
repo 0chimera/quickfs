@@ -384,6 +384,65 @@ fn being_reachable_from_elsewhere_can_be_switched_off() {
     assert!(pair.network.internet.connect(pair.device.id).is_err());
 }
 
+/// Phones freeze programs in the background, so those leave the network first.
+#[test]
+fn a_paused_device_is_gone_until_it_resumes() {
+    for pair in Pair::both_ways("paused") {
+        let nearby = pair.device.address.is_some();
+        let is_found = || !pair.network.addresses(pair.device.id).is_empty();
+        let connects = || TcpStream::connect(("127.0.0.1", pair.receiver.port)).is_ok();
+        let file = pair.file("a.txt", b"hello");
+        while nearby && !is_found() {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        pair.receiving.pause();
+        assert!(!connects());
+        assert!(pair.receiving.peers().is_empty());
+        while is_found() || !pair.network.internet.reachable([pair.device.id]).is_empty() {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // This must not wake it up.
+        pair.receiving.follow(&pair.receiver);
+        assert!(pair.send(std::slice::from_ref(&file)).is_err());
+
+        for _ in 0..3 {
+            pair.receiving.resume(&pair.receiver);
+            pair.receiving.pause();
+        }
+        pair.receiving.resume(&pair.receiver);
+        let is_back = || match nearby {
+            true => is_found() && connects(),
+            false => !pair.network.internet.reachable([pair.device.id]).is_empty(),
+        };
+        while !is_back() {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        pair.send(&[file]).unwrap();
+        assert_eq!(fs::read(pair.received("a.txt")).unwrap(), b"hello");
+    }
+}
+
+/// Devices nearby need no server, so it doesn't matter if it's down.
+#[test]
+fn an_unreachable_server_is_no_obstacle_nearby() {
+    let mut pair = Pair::new("no-server");
+    pair.receiving.pause();
+    pair.sender.set("server", "127.0.0.1:1").unwrap();
+    pair.sender.set("internet", "on").unwrap();
+    pair.network = Network::join(&pair.sender);
+    pair.device.address = None;
+    let file = pair.file("a.txt", b"hello");
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            std::thread::sleep(Duration::from_millis(1500));
+            pair.receiving.resume(&pair.receiver);
+        });
+        pair.send(&[file]).unwrap();
+    });
+    assert_eq!(fs::read(pair.received("a.txt")).unwrap(), b"hello");
+}
+
 #[test]
 fn progress_counts_what_arrived() {
     let pair = Pair::apart("progress");
