@@ -583,6 +583,8 @@ mod tests {
         };
         wait_for("the phone finding the computer", || sees(&seen_by_phone, &computer));
         wait_for("the computer finding the phone", || sees(&seen_by_computer, &phone));
+        // Only iOS asks the user.
+        assert!(!on_phone.is_denied());
 
         let renamed = Announcement { name: "Another name".into(), ..phone.clone() };
         on_phone.announce(&renamed).unwrap();
