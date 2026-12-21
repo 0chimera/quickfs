@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=QuickFS
+Comment=Send files to your other devices
+Exec=quickfs-gui
+Icon=quickfs
+StartupWMClass=quickfs
+Categories=Network;FileTransfer;
+Terminal=false

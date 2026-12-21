@@ -1,0 +1,435 @@
+//! Accepting files from other devices.
+//!
+//! A transfer is written to a hidden folder inside the download folder. Each
+//! file or folder moves into place once it is complete, so nothing half
+//! finished ever shows up, and existing files are never overwritten.
+
+use crate::config::Config;
+use crate::discovery::Network;
+use crate::send::{EXECUTABLE, FOLDER};
+use crate::wire::{Channel, Kind};
+use crate::{Result, printable};
+use std::ffi::OsString;
+use std::fs::{self, File};
+use std::io::{ErrorKind, Write};
+use std::net::{Ipv4Addr, TcpListener};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+const MAX_CONNECTIONS: usize = 64;
+const TEMPORARY: &str = ".quickfs-";
+
+#[derive(Debug)]
+pub enum Event {
+    Started {
+        from: String,
+        files: u64,
+        total: u64,
+    },
+    Progress {
+        done: u64,
+    },
+    /// Where the received files and folders ended up.
+    Finished {
+        saved: Vec<PathBuf>,
+        bytes: u64,
+    },
+    Failed {
+        reason: String,
+    },
+}
+
+/// Called with a number identifying the transfer, from any thread.
+pub type Handler = Arc<dyn Fn(u64, Event) + Send + Sync>;
+
+/// Starts accepting files in the background and announces this device.
+/// Fails if another QuickFS is already doing that.
+pub fn start(config: Config, network: &Network, handler: Handler) -> Result<()> {
+    let listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, config.port)).map_err(|e| {
+        if e.kind() == ErrorKind::AddrInUse {
+            "QuickFS is already running on this device".into()
+        } else {
+            crate::Error::from(format!("Can't listen on port {}: {e}", config.port))
+        }
+    })?;
+    fs::create_dir_all(&config.downloads)
+        .map_err(|e| format!("Can't use {}: {e}", config.downloads.display()))?;
+    // Holding the port means no transfer is running, so these are left over
+    // from a crash.
+    remove_leftovers(&config.downloads);
+    network.announce(config.id, config.port)?;
+
+    let config = Arc::new(config);
+    let open = Arc::new(AtomicUsize::new(0));
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(stream) = stream else {
+                // Usually out of file descriptors. Don't spin on it.
+                std::thread::sleep(Duration::from_millis(100));
+                continue;
+            };
+            if open.load(Ordering::Relaxed) >= MAX_CONNECTIONS {
+                continue;
+            }
+            let slot = Slot::take(&open);
+            let (config, handler) = (config.clone(), handler.clone());
+            std::thread::spawn(move || {
+                let _slot = slot;
+                if let Ok(channel) = Channel::accept(stream, &config) {
+                    receive(channel, &config, &handler);
+                }
+            });
+        }
+    });
+    Ok(())
+}
+
+struct Slot(Arc<AtomicUsize>);
+
+impl Slot {
+    fn take(open: &Arc<AtomicUsize>) -> Self {
+        open.fetch_add(1, Ordering::Relaxed);
+        Self(open.clone())
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+fn receive(mut channel: Channel, config: &Config, handler: &Handler) {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+
+    // Hanging up right after the handshake is how devices check on each other.
+    let Ok((Kind::Offer, offer)) = channel.receive() else { return };
+    let Some((files, total)) = parse_offer(offer) else { return };
+
+    let transfer = NEXT.fetch_add(1, Ordering::Relaxed);
+    let emit = |event| handler(transfer, event);
+    let known = config.devices().unwrap_or_default();
+    let known = known.into_iter().find(|d| d.id == channel.peer);
+    let from = known.map_or_else(|| channel.peer_name.clone(), |d| d.name);
+    emit(Event::Started { from, files, total });
+
+    let mut inbox = match Inbox::create(&config.downloads) {
+        Ok(inbox) => inbox,
+        Err(e) => {
+            let reason = format!("Can't write to {}: {e}", config.downloads.display());
+            channel.abort(&reason);
+            return emit(Event::Failed { reason });
+        }
+    };
+    loop {
+        let (kind, body) = match channel.receive() {
+            Ok(message) => message,
+            Err(e) => return emit(Event::Failed { reason: e.to_string() }),
+        };
+        let step = match kind {
+            Kind::File => inbox.open(body),
+            Kind::Data => inbox.write(body),
+            Kind::End => inbox.finish(),
+            Kind::Abort => {
+                let reason = printable(&String::from_utf8_lossy(body));
+                return emit(Event::Failed { reason });
+            }
+            _ => Err("Unexpected message".into()),
+        };
+        if let Err(e) = step {
+            let reason = e.to_string();
+            channel.abort(&reason);
+            return emit(Event::Failed { reason });
+        }
+        match kind {
+            Kind::Data => emit(Event::Progress { done: inbox.bytes }),
+            Kind::End => {
+                let saved = std::mem::take(&mut inbox.saved);
+                let bytes = inbox.bytes;
+                drop(inbox);
+                // It's all saved. If the sender left early that's its problem.
+                let _ = channel.send(Kind::Saved, &[]);
+                return emit(Event::Finished { saved, bytes });
+            }
+            _ => {}
+        }
+    }
+}
+
+fn parse_offer(body: &[u8]) -> Option<(u64, u64)> {
+    let (files, total) = body.split_at_checked(8)?;
+    Some((u64::from_be_bytes(files.try_into().ok()?), u64::from_be_bytes(total.try_into().ok()?)))
+}
+
+/// One transfer on its way to disk.
+struct Inbox {
+    downloads: PathBuf,
+    temporary: PathBuf,
+    current: Option<Incoming>,
+    /// Top-level name being received; when it changes the last one is done.
+    top: Option<OsString>,
+    saved: Vec<PathBuf>,
+    bytes: u64,
+}
+
+struct Incoming {
+    file: File,
+    left: u64,
+    modified: SystemTime,
+}
+
+impl Inbox {
+    fn create(downloads: &Path) -> Result<Self> {
+        fs::create_dir_all(downloads)?;
+        let mut number = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos() as u64;
+        loop {
+            let temporary = downloads.join(format!("{TEMPORARY}{number:016x}"));
+            match fs::create_dir(&temporary) {
+                Ok(()) => {
+                    return Ok(Self {
+                        downloads: downloads.to_path_buf(),
+                        temporary,
+                        current: None,
+                        top: None,
+                        saved: Vec::new(),
+                        bytes: 0,
+                    });
+                }
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => number += 1,
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+
+    fn open(&mut self, header: &[u8]) -> Result<()> {
+        self.close()?;
+        if header.len() < 17 {
+            return Err("Broken file header".into());
+        }
+        let flags = header[0];
+        let size = u64::from_be_bytes(header[1..9].try_into()?);
+        let modified = u64::from_be_bytes(header[9..17].try_into()?);
+        let path = safe_path(std::str::from_utf8(&header[17..])?)?;
+
+        let top = path.iter().next().unwrap().to_os_string();
+        if self.top.as_ref() != Some(&top) {
+            self.deliver()?;
+            self.top = Some(top);
+        }
+
+        let path = self.temporary.join(path);
+        if flags & FOLDER != 0 {
+            fs::create_dir_all(&path)?;
+            return Ok(());
+        }
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        // Names that only differ in case clash on macOS and Windows.
+        let mut file = None;
+        for path in alternatives(&path) {
+            match File::create_new(&path) {
+                Ok(created) => {
+                    file = Some(created);
+                    break;
+                }
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(format!("Can't create {}: {e}", file_name(&path)).into()),
+            }
+        }
+        let file = file.ok_or("Too many files with the same name")?;
+        if flags & EXECUTABLE != 0 {
+            make_executable(&file)?;
+        }
+        self.current = Some(Incoming {
+            file,
+            left: size,
+            modified: UNIX_EPOCH.checked_add(Duration::from_secs(modified)).unwrap_or(UNIX_EPOCH),
+        });
+        Ok(())
+    }
+
+    fn write(&mut self, data: &[u8]) -> Result<()> {
+        let current = self.current.as_mut().ok_or("Data without a file")?;
+        let len = data.len() as u64;
+        current.left = current.left.checked_sub(len).ok_or("More data than announced")?;
+        current.file.write_all(data).map_err(|e| format!("Can't save the file: {e}"))?;
+        self.bytes += len;
+        Ok(())
+    }
+
+    fn close(&mut self) -> Result<()> {
+        if let Some(done) = self.current.take() {
+            if done.left > 0 {
+                return Err("Less data than announced".into());
+            }
+            if done.modified > UNIX_EPOCH {
+                let _ = done.file.set_modified(done.modified);
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self) -> Result<()> {
+        self.close()?;
+        self.deliver()
+    }
+
+    /// Moves everything complete into the download folder.
+    fn deliver(&mut self) -> Result<()> {
+        // Two transfers must not settle on the same free name.
+        static NAMING: Mutex<()> = Mutex::new(());
+        let _naming = NAMING.lock().unwrap_or_else(|e| e.into_inner());
+
+        for entry in fs::read_dir(&self.temporary)? {
+            let entry = entry?;
+            let target = alternatives(&self.downloads.join(entry.file_name()))
+                .find(|path| fs::symlink_metadata(path).is_err())
+                .ok_or("Too many files with the same name")?;
+            rename(&entry.path(), &target)
+                .map_err(|e| format!("Can't save {}: {e}", file_name(&target)))?;
+            self.saved.push(target);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Inbox {
+    fn drop(&mut self) {
+        // Windows can't delete a file that is still open.
+        self.current = None;
+        let _ = fs::remove_dir_all(&self.temporary);
+    }
+}
+
+/// On Windows a virus scanner may briefly hold on to a file just written.
+fn rename(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut tries = if cfg!(windows) { 50 } else { 0 };
+    loop {
+        match fs::rename(from, to) {
+            Err(e) if tries > 0 && e.kind() == ErrorKind::PermissionDenied => {
+                tries -= 1;
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            result => return result,
+        }
+    }
+}
+
+/// `photo.jpg`, `photo (1).jpg`, `photo (2).jpg`, ...
+fn alternatives(path: &Path) -> impl Iterator<Item = PathBuf> {
+    let path = path.to_path_buf();
+    let stem = path.file_stem().unwrap_or_default().to_os_string();
+    let extension = path.extension().map(|e| e.to_os_string());
+    (0..100_000).map(move |n| {
+        if n == 0 {
+            return path.clone();
+        }
+        let mut name = stem.clone();
+        name.push(format!(" ({n})"));
+        if let Some(extension) = &extension {
+            name.push(".");
+            name.push(extension);
+        }
+        path.with_file_name(name)
+    })
+}
+
+fn file_name(path: &Path) -> String {
+    printable(&path.file_name().unwrap_or_default().to_string_lossy())
+}
+
+/// Turns a path from another device into one that stays inside our folder
+/// and that this system can store.
+fn safe_path(path: &str) -> Result<PathBuf> {
+    let mut out = PathBuf::new();
+    for part in path.split('/') {
+        if part.is_empty() || part == "." || part == ".." || part.contains('\0') {
+            return Err("Refusing an unsafe file path".into());
+        }
+        out.push(if cfg!(windows) { windows_name(part) } else { part.to_string() });
+    }
+    Ok(out)
+}
+
+/// Replaces what Windows doesn't allow in names.
+fn windows_name(name: &str) -> String {
+    let name: String = name
+        .chars()
+        .map(|c| if c.is_control() || r#"<>:"/\|?*"#.contains(c) { '_' } else { c })
+        .collect();
+    let trimmed = name.trim_end_matches(['.', ' ']);
+    let stem = trimmed.split('.').next().unwrap_or_default().trim_end().to_uppercase();
+    let numbered = |prefix| {
+        stem.strip_prefix(prefix)
+            .is_some_and(|n: &str| n.chars().count() == 1 && "0123456789¹²³".contains(n))
+    };
+    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
+        || numbered("COM")
+        || numbered("LPT");
+    if reserved || trimmed.is_empty() { format!("_{trimmed}") } else { trimmed.to_string() }
+}
+
+fn remove_leftovers(downloads: &Path) {
+    let Ok(entries) = fs::read_dir(downloads) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let number = name.to_str().and_then(|n| n.strip_prefix(TEMPORARY));
+        let ours =
+            number.is_some_and(|n| n.len() == 16 && n.chars().all(|c| c.is_ascii_hexdigit()));
+        if ours && entry.file_type().is_ok_and(|t| t.is_dir()) {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+#[cfg(unix)]
+fn make_executable(file: &File) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = file.metadata()?.permissions().mode();
+    // Executable for whoever may read it, which respects the umask.
+    file.set_permissions(fs::Permissions::from_mode(mode | (mode & 0o444) >> 2))
+}
+
+#[cfg(not(unix))]
+fn make_executable(_: &File) -> std::io::Result<()> {
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paths_cannot_escape() {
+        for bad in ["", "/etc/passwd", "../x", "a/../../x", "a//b", "a/.", "a\0b"] {
+            assert!(safe_path(bad).is_err(), "{bad}");
+        }
+        assert_eq!(safe_path("a/b c.txt").unwrap(), Path::new("a").join("b c.txt"));
+    }
+
+    #[test]
+    fn windows_names_are_made_valid() {
+        for (name, expected) in [
+            ("fine.txt", "fine.txt"),
+            ("a:b\\c?.txt", "a_b_c_.txt"),
+            ("dots...", "dots"),
+            ("con", "_con"),
+            ("NUL.tar.gz", "_NUL.tar.gz"),
+            ("com1.txt", "_com1.txt"),
+            ("common", "common"),
+            ("...", "_"),
+        ] {
+            assert_eq!(windows_name(name), expected);
+        }
+    }
+
+    #[test]
+    fn taken_names_get_a_number() {
+        let names: Vec<_> = alternatives(Path::new("d/a.tar.gz")).take(3).collect();
+        assert_eq!(names, ["d/a.tar.gz", "d/a.tar (1).gz", "d/a.tar (2).gz"].map(PathBuf::from));
+        assert_eq!(alternatives(Path::new("d/.env")).nth(1).unwrap(), Path::new("d/.env (1)"));
+    }
+}

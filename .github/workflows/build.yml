@@ -1,0 +1,143 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  MACOSX_DEPLOYMENT_TARGET: "11.0"
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The oldest Ubuntu available, so the programs also run on older systems.
+          - { name: linux-x86_64, os: ubuntu-22.04 }
+          - { name: linux-arm64, os: ubuntu-22.04-arm }
+          - { name: macos, os: macos-15 }
+          - { name: windows-x86_64, os: windows-2022 }
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: ${{ matrix.name }}-${{ hashFiles('Cargo.lock') }}
+
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal --component clippy && rustup default stable
+
+      - name: Install libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake g++ pkg-config xvfb \
+            libx11-dev libxext-dev libxft-dev libxinerama-dev libxcursor-dev \
+            libxrender-dev libxfixes-dev libpango1.0-dev libgl1-mesa-dev libglu1-mesa-dev
+
+      # Makes the programs run without installing the Visual C++ runtime.
+      - name: Link the C runtime statically
+        if: runner.os == 'Windows'
+        shell: bash
+        run: echo "RUSTFLAGS=-C target-feature=+crt-static" >> "$GITHUB_ENV"
+
+      - name: Test
+        run: cargo test --release --locked --no-default-features
+
+      - name: Lint
+        run: cargo clippy --release --locked --all-targets -- -D warnings
+
+      - name: Build
+        if: runner.os != 'macOS'
+        run: cargo build --release --locked
+
+      - name: Build for Apple silicon and Intel
+        if: runner.os == 'macOS'
+        run: |
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          cargo build --release --locked --target aarch64-apple-darwin
+          cargo build --release --locked --target x86_64-apple-darwin
+          for program in quickfs quickfs-gui; do
+            lipo -create -output "target/release/$program" \
+              "target/aarch64-apple-darwin/release/$program" \
+              "target/x86_64-apple-darwin/release/$program"
+          done
+
+      # The window has to come up and stay up on every system.
+      - name: Open the window
+        shell: bash
+        run: |
+          export QUICKFS_CONFIG="$RUNNER_TEMP/quickfs"
+          target/release/quickfs id
+          run=""
+          if [ "$RUNNER_OS" = Linux ]; then run="xvfb-run -a"; fi
+          $run target/release/quickfs-gui & pid=$!
+          sleep 8
+          kill -0 $pid
+          kill $pid
+
+      - name: Package
+        shell: bash
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          mkdir -p out
+          case "$RUNNER_OS" in
+            Linux)
+              folder=QuickFS-${{ matrix.name }}
+              mkdir $folder
+              cp target/release/quickfs target/release/quickfs-gui packaging/quickfs.desktop $folder
+              cp assets/icon-256.png $folder/quickfs.png
+              tar -czf out/$folder.tar.gz $folder
+              ;;
+            macOS)
+              mkdir -p QuickFS/QuickFS.app/Contents/{MacOS,Resources}
+              cp target/release/quickfs-gui QuickFS/QuickFS.app/Contents/MacOS/
+              cp assets/icon.icns QuickFS/QuickFS.app/Contents/Resources/
+              sed "s/VERSION/$version/" packaging/Info.plist > QuickFS/QuickFS.app/Contents/Info.plist
+              plutil -lint QuickFS/QuickFS.app/Contents/Info.plist
+              cp target/release/quickfs QuickFS/
+              codesign --force --sign - QuickFS/quickfs QuickFS/QuickFS.app
+              tar -czf out/QuickFS-macos.tar.gz QuickFS
+              ;;
+            Windows)
+              mkdir QuickFS
+              cp target/release/quickfs.exe target/release/quickfs-gui.exe QuickFS
+              7z a out/QuickFS-${{ matrix.name }}.zip QuickFS
+              ;;
+          esac
+          ls -l target/release/quickfs* out
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: QuickFS-${{ matrix.name }}
+          path: out/*
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: out
+          merge-multiple: true
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" out/* --repo "$GITHUB_REPOSITORY" --generate-notes

@@ -1,0 +1,245 @@
+//! Two devices on one machine, talking over a real socket.
+
+use quickfs::config::{Config, Device};
+use quickfs::discovery::Network;
+use quickfs::receive::{self, Event};
+use quickfs::send::{self, Sent};
+use quickfs::wire::{Channel, Kind};
+use std::fs;
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, channel};
+use std::time::Duration;
+
+struct Pair {
+    root: PathBuf,
+    sender: Config,
+    device: Device,
+    network: Network,
+    events: Receiver<Event>,
+}
+
+impl Pair {
+    fn new(name: &str) -> Self {
+        let root = std::env::temp_dir().join(format!("quickfs-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let mut sender = Config::open_in(root.join("sender")).unwrap();
+        sender.set("name", "Sender").unwrap();
+        let mut receiver = Config::open_in(root.join("receiver")).unwrap();
+        receiver.set("name", "Receiver").unwrap();
+        receiver.set("folder", root.join("downloads").to_str().unwrap()).unwrap();
+        receiver.port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+
+        let device = Device {
+            id: receiver.id,
+            address: Some(format!("127.0.0.1:{}", receiver.port)),
+            name: receiver.id.to_string(),
+        };
+        sender.save_device(device.clone()).unwrap();
+        let network = Network::join();
+        let (tx, events) = channel();
+        let tx = std::sync::Mutex::new(tx);
+        let handler = move |_, event| {
+            let _ = tx.lock().unwrap().send(event);
+        };
+        receive::start(receiver, &network, std::sync::Arc::new(handler)).unwrap();
+        fs::create_dir_all(root.join("src")).unwrap();
+        Self { root, sender, device, network, events }
+    }
+
+    fn file(&self, name: &str, content: &[u8]) -> PathBuf {
+        let path = self.root.join("src").join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, content).unwrap();
+        path
+    }
+
+    fn send(&self, paths: &[PathBuf]) -> quickfs::Result<Sent> {
+        let cancel = AtomicBool::new(false);
+        send::send(&self.sender, &self.network, &self.device, paths, &cancel, |_| {})
+    }
+
+    fn outcome(&self) -> Event {
+        loop {
+            match self.events.recv_timeout(Duration::from_secs(20)).unwrap() {
+                Event::Started { .. } | Event::Progress { .. } => {}
+                end => return end,
+            }
+        }
+    }
+
+    fn received(&self, name: &str) -> PathBuf {
+        self.root.join("downloads").join(name)
+    }
+
+    fn downloads(&self) -> Vec<String> {
+        let mut names: Vec<_> = fs::read_dir(self.root.join("downloads"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+}
+
+impl Drop for Pair {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+/// Bytes that don't repeat in step with the message size.
+fn noise(len: usize) -> Vec<u8> {
+    let mut state = 1u32;
+    let next = || {
+        state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+        (state >> 24) as u8
+    };
+    std::iter::repeat_with(next).take(len).collect()
+}
+
+#[test]
+fn files_and_folders_arrive_intact() {
+    let pair = Pair::new("intact");
+    // Around the edges of one and two messages.
+    let sizes = [0, 1, 65517, 65518, 65519, 131036, 3_000_000];
+    let mut paths = Vec::new();
+    for size in sizes {
+        paths.push(pair.file(&format!("{size}.bin"), &noise(size)));
+    }
+    pair.file("album/one.txt", b"one");
+    pair.file("album/deep/er/two é.txt", b"two");
+    fs::create_dir_all(pair.root.join("src/album/empty")).unwrap();
+    paths.push(pair.root.join("src/album"));
+
+    let sent = pair.send(&paths).unwrap();
+    assert_eq!(sent.files, 9);
+    assert!(sent.skipped.is_empty());
+    let Event::Finished { saved, bytes } = pair.outcome() else { panic!() };
+    assert_eq!(saved.len(), 8);
+    assert_eq!(bytes, sizes.iter().sum::<usize>() as u64 + 6);
+    assert_eq!(bytes, sent.bytes);
+    for size in sizes {
+        assert!(fs::read(pair.received(&format!("{size}.bin"))).unwrap() == noise(size));
+    }
+    assert_eq!(fs::read(pair.received("album/deep/er/two é.txt")).unwrap(), b"two");
+    assert!(pair.received("album/empty").is_dir());
+    assert!(!pair.downloads().iter().any(|n| n.starts_with(".quickfs-")));
+    // The name the other device goes by was picked up on the way.
+    assert_eq!(pair.sender.devices().unwrap()[0].name, "Receiver");
+}
+
+#[test]
+fn existing_files_are_kept() {
+    let pair = Pair::new("existing");
+    let path = pair.file("note.txt", b"first");
+    pair.send(std::slice::from_ref(&path)).unwrap();
+    fs::write(&path, b"second").unwrap();
+    pair.send(&[path]).unwrap();
+    assert_eq!(pair.downloads(), ["note (1).txt", "note.txt"]);
+    assert_eq!(fs::read(pair.received("note.txt")).unwrap(), b"first");
+    assert_eq!(fs::read(pair.received("note (1).txt")).unwrap(), b"second");
+}
+
+#[test]
+fn same_name_from_two_folders() {
+    let pair = Pair::new("same");
+    let paths = [pair.file("a/x.txt", b"a"), pair.file("b/x.txt", b"b")];
+    pair.send(&paths).unwrap();
+    assert_eq!(pair.downloads(), ["x (1).txt", "x.txt"]);
+}
+
+#[test]
+fn metadata_is_kept() {
+    let pair = Pair::new("metadata");
+    let path = pair.file("tool", b"#!/bin/sh\n");
+    let time = std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+    fs::File::options().write(true).open(&path).unwrap().set_modified(time).unwrap();
+    #[cfg(unix)]
+    fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    pair.send(&[path]).unwrap();
+    let meta = fs::metadata(pair.received("tool")).unwrap();
+    assert_eq!(meta.modified().unwrap(), time);
+    #[cfg(unix)]
+    assert_ne!(std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o100, 0);
+}
+
+#[test]
+fn cancelling_leaves_nothing_behind() {
+    let pair = Pair::new("cancel");
+    let path = pair.file("big.bin", &noise(20_000_000));
+    let cancel = AtomicBool::new(false);
+    let result = send::send(&pair.sender, &pair.network, &pair.device, &[path], &cancel, |p| {
+        cancel.store(p.done > 5_000_000, Ordering::Relaxed);
+    });
+    assert_eq!(result.unwrap_err().to_string(), "Cancelled");
+    let Event::Failed { reason } = pair.outcome() else { panic!() };
+    assert_eq!(reason, "Cancelled");
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(pair.downloads().is_empty());
+}
+
+#[test]
+fn the_sender_learns_why_the_receiver_stopped() {
+    let pair = Pair::new("refused");
+    let downloads = pair.root.join("downloads");
+    fs::remove_dir_all(&downloads).unwrap();
+    fs::write(&downloads, b"not a folder").unwrap();
+    let path = pair.file("big.bin", &noise(20_000_000));
+    let error = pair.send(&[path]).unwrap_err().to_string();
+    assert!(error.contains("The other device stopped: Can't write to"), "{error}");
+}
+
+#[test]
+fn a_wrong_id_gets_nowhere() {
+    let mut pair = Pair::new("wrong");
+    pair.device.id = pair.sender.id;
+    let path = pair.file("secret.txt", b"secret");
+    let error = pair.send(&[path]).unwrap_err().to_string();
+    assert!(error.contains("doesn't have the ID"), "{error}");
+    assert!(pair.events.try_recv().is_err());
+}
+
+/// Speaks the protocol directly, to do things the real sender never would.
+fn misbehave(pair: &Pair, steps: impl FnOnce(&mut Channel)) -> String {
+    let stream = TcpStream::connect(pair.device.address.as_ref().unwrap()).unwrap();
+    let mut channel = Channel::connect(stream, &pair.sender, pair.device.id).unwrap();
+    channel.send(Kind::Offer, &[0; 16]).unwrap();
+    steps(&mut channel);
+    match channel.receive().unwrap() {
+        (Kind::Abort, reason) => String::from_utf8_lossy(reason).into_owned(),
+        (other, _) => panic!("{other:?}"),
+    }
+}
+
+fn header(size: u64, path: &str) -> Vec<u8> {
+    let mut out = vec![0];
+    out.extend(size.to_be_bytes());
+    out.extend([0; 8]);
+    out.extend(path.as_bytes());
+    out
+}
+
+#[test]
+fn hostile_senders_are_stopped() {
+    let pair = Pair::new("hostile");
+    for path in ["../evil", "/tmp/evil", "a/../../evil", ""] {
+        let reason = misbehave(&pair, |c| c.send(Kind::File, &header(0, path)).unwrap());
+        assert_eq!(reason, "Refusing an unsafe file path");
+    }
+    let reason = misbehave(&pair, |c| {
+        c.send(Kind::File, &header(3, "x")).unwrap();
+        c.send(Kind::Data, b"four").unwrap();
+    });
+    assert_eq!(reason, "More data than announced");
+    let reason = misbehave(&pair, |c| {
+        c.send(Kind::File, &header(3, "x")).unwrap();
+        c.send(Kind::End, b"").unwrap();
+    });
+    assert_eq!(reason, "Less data than announced");
+    assert_eq!(misbehave(&pair, |c| c.send(Kind::Data, b"x").unwrap()), "Data without a file");
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(pair.downloads().is_empty());
+    assert!(!Path::new(&pair.root.join("evil")).exists());
+}
