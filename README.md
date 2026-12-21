@@ -121,7 +121,8 @@ servers anymore, and it keeps files for devices that are offline.
 
 Devices on other networks have to reach the server on TCP port 47820. At home, forward
 that port to it in your router, and enter your public address or a domain name on the
-other devices. On a rented server, open the port in its firewall.
+other devices. On a rented server, open the port in its firewall, for example with
+`sudo ufw allow 47820/tcp`.
 
 Registered devices show up under **On your server**. When you send files to one that is
 offline, they go to the server and are marked **pending…** until the device is back and
