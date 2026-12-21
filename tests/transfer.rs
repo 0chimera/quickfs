@@ -3,7 +3,7 @@
 use quickfs::config::{Config, Device};
 use quickfs::discovery::Network;
 use quickfs::receive::{self, Event};
-use quickfs::send::{self, Sent};
+use quickfs::send::{self, Sent, Status};
 use quickfs::wire::{Channel, Kind};
 use std::fs;
 use std::net::{TcpListener, TcpStream};
@@ -15,6 +15,7 @@ use std::time::Duration;
 struct Pair {
     root: PathBuf,
     sender: Config,
+    receiver: Config,
     device: Device,
     network: Network,
     events: Receiver<Event>,
@@ -29,6 +30,7 @@ impl Pair {
         let mut receiver = Config::open_in(root.join("receiver")).unwrap();
         receiver.set("name", "Receiver").unwrap();
         receiver.set("folder", root.join("downloads").to_str().unwrap()).unwrap();
+        receiver.allow(sender.id, "Sender").unwrap();
         receiver.port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
 
         let device = Device {
@@ -43,9 +45,9 @@ impl Pair {
         let handler = move |_, event| {
             let _ = tx.lock().unwrap().send(event);
         };
-        receive::start(receiver, &network, std::sync::Arc::new(handler)).unwrap();
+        receive::start(receiver.clone(), &network, std::sync::Arc::new(handler)).unwrap();
         fs::create_dir_all(root.join("src")).unwrap();
-        Self { root, sender, device, network, events }
+        Self { root, sender, receiver, device, network, events }
     }
 
     fn file(&self, name: &str, content: &[u8]) -> PathBuf {
@@ -75,7 +77,8 @@ impl Pair {
 
     fn downloads(&self) -> Vec<String> {
         let mut names: Vec<_> = fs::read_dir(self.root.join("downloads"))
-            .unwrap()
+            .into_iter()
+            .flatten()
             .map(|e| e.unwrap().file_name().into_string().unwrap())
             .collect();
         names.sort();
@@ -170,9 +173,12 @@ fn cancelling_leaves_nothing_behind() {
     let pair = Pair::new("cancel");
     let path = pair.file("big.bin", &noise(20_000_000));
     let cancel = AtomicBool::new(false);
-    let result = send::send(&pair.sender, &pair.network, &pair.device, &[path], &cancel, |p| {
-        cancel.store(p.done > 5_000_000, Ordering::Relaxed);
-    });
+    let result =
+        send::send(&pair.sender, &pair.network, &pair.device, &[path], &cancel, |status| {
+            if let Status::Sending { done, .. } = status {
+                cancel.store(done > 5_000_000, Ordering::Relaxed);
+            }
+        });
     assert_eq!(result.unwrap_err().to_string(), "Cancelled");
     let Event::Failed { reason } = pair.outcome() else { panic!() };
     assert_eq!(reason, "Cancelled");
@@ -184,7 +190,6 @@ fn cancelling_leaves_nothing_behind() {
 fn the_sender_learns_why_the_receiver_stopped() {
     let pair = Pair::new("refused");
     let downloads = pair.root.join("downloads");
-    fs::remove_dir_all(&downloads).unwrap();
     fs::write(&downloads, b"not a folder").unwrap();
     // Whether that happens mid-file or when everything has already been sent.
     for size in [20_000_000, 10] {
@@ -204,11 +209,96 @@ fn a_wrong_id_gets_nowhere() {
     assert!(pair.events.try_recv().is_err());
 }
 
+/// Runs `act` while answering the question it should lead to.
+fn asked<T: Send>(pair: &Pair, reply: bool, act: impl FnOnce() -> T + Send) -> T {
+    std::thread::scope(|scope| {
+        let running = scope.spawn(act);
+        let event = pair.events.recv_timeout(Duration::from_secs(20)).unwrap();
+        let Event::Asked { id, name, answer } = event else { panic!("{event:?}") };
+        assert_eq!((id, name.as_str()), (pair.sender.id, "Sender"));
+        assert!(pair.downloads().is_empty());
+        answer.send(reply).unwrap();
+        running.join().unwrap()
+    })
+}
+
+impl Pair {
+    fn ask(&self) -> quickfs::Result<Option<bool>> {
+        let cancel = AtomicBool::new(false);
+        send::connect(&self.sender, &self.network, &self.device, &cancel)?.ask(&cancel, || {})
+    }
+
+    /// Everything but the events, which can't be shared between threads.
+    fn sending(&self, path: PathBuf) -> impl FnOnce() -> quickfs::Result<Sent> + Send + use<> {
+        let (sender, device) = (self.sender.clone(), self.device.clone());
+        move || {
+            let cancel = AtomicBool::new(false);
+            send::send(&sender, &Network::join(), &device, &[path], &cancel, |_| {})
+        }
+    }
+}
+
+#[test]
+fn strangers_need_a_yes_which_is_remembered() {
+    let pair = Pair::new("yes");
+    pair.receiver.disallow(pair.sender.id).unwrap();
+    let path = pair.file("hello.txt", b"hello");
+    asked(&pair, true, pair.sending(path.clone())).unwrap();
+    assert_eq!(pair.downloads(), ["hello.txt"]);
+    assert!(matches!(pair.outcome(), Event::Finished { .. }));
+    // No more questions from here on.
+    pair.send(&[path]).unwrap();
+    assert!(matches!(pair.outcome(), Event::Finished { .. }));
+    assert_eq!(pair.ask().unwrap(), Some(true));
+}
+
+#[test]
+fn a_no_keeps_everything_out() {
+    let pair = Pair::new("no");
+    pair.receiver.disallow(pair.sender.id).unwrap();
+    let path = pair.file("hello.txt", b"hello");
+    let error = asked(&pair, false, pair.sending(path)).unwrap_err().to_string();
+    assert_eq!(error, "Receiver didn't allow files from this device");
+    assert!(pair.downloads().is_empty());
+    // Asking again right away is refused without bothering anyone.
+    assert_eq!(pair.ask().unwrap(), Some(false));
+    assert!(pair.events.try_recv().is_err());
+    assert!(!pair.receiver.is_allowed(pair.sender.id));
+}
+
+#[test]
+fn a_question_goes_away_with_the_device_that_asked() {
+    let pair = Pair::new("withdrawn");
+    pair.receiver.disallow(pair.sender.id).unwrap();
+    let cancel = AtomicBool::new(false);
+    let mut channel = send::connect(&pair.sender, &pair.network, &pair.device, &cancel).unwrap();
+    // Gives up as soon as it learns that someone has to be asked.
+    let answer = channel.ask(&cancel, || cancel.store(true, Ordering::Relaxed));
+    assert_eq!(answer.unwrap(), None);
+    drop(channel);
+    let next = || pair.events.recv_timeout(Duration::from_secs(20)).unwrap();
+    // Held on to, because dropping a question counts as a no.
+    let question = next();
+    assert!(matches!(question, Event::Asked { .. }));
+    assert!(matches!(next(), Event::Withdrawn));
+}
+
+#[test]
+fn the_folder_can_change_while_running() {
+    let pair = Pair::new("folder");
+    let elsewhere = pair.root.join("elsewhere");
+    let mut other = Config::open_in(pair.root.join("receiver")).unwrap();
+    other.set("folder", elsewhere.to_str().unwrap()).unwrap();
+    pair.send(&[pair.file("a.txt", b"a")]).unwrap();
+    assert_eq!(fs::read(elsewhere.join("a.txt")).unwrap(), b"a");
+}
+
 /// Speaks the protocol directly, to do things the real sender never would.
 fn misbehave(pair: &Pair, steps: impl FnOnce(&mut Channel)) -> String {
     let stream = TcpStream::connect(pair.device.address.as_ref().unwrap()).unwrap();
     let mut channel = Channel::connect(stream, &pair.sender, pair.device.id).unwrap();
     channel.send(Kind::Offer, &[0; 16]).unwrap();
+    assert_eq!(channel.receive().unwrap().0, Kind::Yes);
     steps(&mut channel);
     match channel.receive().unwrap() {
         (Kind::Abort, reason) => String::from_utf8_lossy(reason).into_owned(),

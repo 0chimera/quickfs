@@ -21,11 +21,11 @@ pub const CANCELLED: &str = "Cancelled";
 pub const EXECUTABLE: u8 = 1;
 pub const FOLDER: u8 = 2;
 
-pub struct Progress<'a> {
-    pub done: u64,
-    pub total: u64,
-    /// The file being sent, relative to what was dropped.
-    pub file: &'a str,
+pub enum Status<'a> {
+    /// Someone at the other device is being asked whether to allow this.
+    Waiting,
+    /// `file` is relative to what was dropped.
+    Sending { done: u64, total: u64, file: &'a str },
 }
 
 #[derive(Default, Debug)]
@@ -51,33 +51,39 @@ pub fn send(
     device: &Device,
     paths: &[PathBuf],
     cancel: &AtomicBool,
-    mut progress: impl FnMut(&Progress),
+    mut status: impl FnMut(Status),
 ) -> Result<Sent> {
     let mut sent = Sent::default();
     let items = collect(paths, &mut sent.skipped)?;
     let total = items.iter().map(|item| item.size).sum();
     let count = items.iter().filter(|item| !item.is_folder).count() as u64;
 
-    let mut channel = connect(config, network, device)?;
+    let mut channel = connect(config, network, device, cancel)?;
+    let mut offer = count.to_be_bytes().to_vec();
+    offer.extend_from_slice(&u64::to_be_bytes(total));
+    channel.send(Kind::Offer, &offer)?;
+    match channel.answer(cancel, || status(Status::Waiting))? {
+        Some(true) => {}
+        Some(false) => {
+            return Err(format!("{} didn't allow files from this device", channel.peer_name).into());
+        }
+        None => return Err(CANCELLED.into()),
+    }
     // Devices announce their own name, so a rename there shows up here.
     if device.name == device.id.to_string() && !channel.peer_name.is_empty() {
         let name = channel.peer_name.clone();
         let _ = config.save_device(Device { name, ..device.clone() });
     }
 
-    let mut offer = count.to_be_bytes().to_vec();
-    offer.extend_from_slice(&u64::to_be_bytes(total));
-    channel.send(Kind::Offer, &offer)?;
-
     let mut done = 0;
     for item in &items {
         let start = done;
-        progress(&Progress { done, total, file: &item.path });
+        status(Status::Sending { done, total, file: &item.path });
         let result = send_item(&mut channel, item, cancel, |n| {
             done += n;
             // The file may have grown since it was counted.
             let done = done.min(total);
-            progress(&Progress { done, total, file: &item.path });
+            status(Status::Sending { done, total, file: &item.path });
         });
         match result {
             Ok(true) if item.is_folder => {}
@@ -106,7 +112,12 @@ pub fn send(
 }
 
 /// Opens a channel to a device, trying every address it might be at.
-pub fn connect(config: &Config, network: &Network, device: &Device) -> Result<Channel> {
+pub fn connect(
+    config: &Config,
+    network: &Network,
+    device: &Device,
+    cancel: &AtomicBool,
+) -> Result<Channel> {
     let deadline = Instant::now() + CONNECT_TIMEOUT;
     let (results, incoming) = mpsc::channel();
     let mut tried = HashSet::new();
@@ -121,6 +132,9 @@ pub fn connect(config: &Config, network: &Network, device: &Device) -> Result<Ch
         });
     }
     while Instant::now() < deadline {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(CANCELLED.into());
+        }
         for address in network.addresses(device.id) {
             if tried.insert(address) {
                 let (config, results, id) = (config.clone(), results.clone(), device.id);

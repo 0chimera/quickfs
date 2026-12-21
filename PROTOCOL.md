@@ -1,4 +1,4 @@
-# QuickFS protocol, version 1
+# QuickFS protocol, version 2
 
 Everything another app, such as one for a phone, needs in order to talk to QuickFS.
 All numbers are big-endian. All text is UTF-8.
@@ -13,34 +13,28 @@ as 12 characters of [Crockford base32](https://www.crockford.com/base32.html)
 (`0123456789ABCDEFGHJKMNPQRSTVWXYZ`), shown as `XXXX-XXXX-XXXX`. When reading an ID,
 ignore dashes, spaces and case, and take `O` as `0` and `I` or `L` as `1`.
 
-Whoever has a device's ID can send files to it, so an ID is never broadcast.
-Two values are derived from the 12 characters without dashes, in capitals:
+IDs are not secret. They let you check that a device is the one it claims to be.
+Whether it may send files is decided by [asking](#permission).
 
-| Value | How |
-| --- | --- |
-| Tag | first 10 bytes of `SHA-256("quickfs/1 tag" ‖ ID)`, as 20 lowercase hex digits |
-| Key | `SHA-256("quickfs/1 psk" ‖ ID)` |
-
-## Finding a device
+## Finding devices
 
 A device that accepts files announces the Bonjour (mDNS) service `_quickfs._tcp`
-in `local.`, with its **tag** as the instance name. To find a saved device, browse
-for the service and compare instance names with the tag of the ID you saved.
+in `local.`. The instance name is its ID, such as `7K3M-Q9XD-2VTA`, and the TXT record
+has its name under the key `name`, up to 200 bytes. Browse for the service to list the
+devices on the network. Anyone can announce any name, so show it but don't trust it.
 
 The default TCP port is 47820. Devices listen on IPv4.
 
-On iOS this works with `NWBrowser` and `NWListener`, and needs no multicast
-entitlement. List `_quickfs._tcp` under `NSBonjourServices` in the app's `Info.plist`.
+On iOS this works with `NWBrowser` (use `bonjourWithTXTRecord` to get the names) and
+`NWListener`, and needs no multicast entitlement. List `_quickfs._tcp` under
+`NSBonjourServices` in the app's `Info.plist`.
 
 ## Connecting
 
 The sender opens a TCP connection and both sides run the
 [Noise](https://noiseprotocol.org/noise.html) handshake
-`Noise_XXpsk0_25519_ChaChaPoly_SHA256`, with
-
-- the prologue `quickfs/1`,
-- the **receiving** device's key from the table above as the pre-shared key,
-- each device's permanent key pair as its static key.
+`Noise_XX_25519_ChaChaPoly_SHA256`, with the prologue `quickfs/2` and each device's
+permanent key pair as its static key.
 
 Every Noise message, during the handshake and after it, is sent as a `u16` length
 followed by that many bytes. The payloads of the three handshake messages are:
@@ -50,13 +44,23 @@ followed by that many bytes. The payloads of the three handshake messages are:
 3. sender: its device name
 
 After message 2 the sender **must** check that the receiver's public key hashes to
-the ID it wanted, and hang up if not. A receiver that can't decrypt message 1 hangs
-up without answering.
+the ID it wanted, and hang up if not. The receiver works out the sender's ID from its
+public key in the same way.
 
-The receiver can work out the sender's ID from its public key, so sending to a device
-also lets that device send back.
+## Permission
 
-Hanging up after the handshake is fine. It's how a device checks that another is there.
+The sender's first message is either
+
+- `A` ask: may I send you files? Used when someone adds a device. Or
+- `O` offer: I have files for you now.
+
+Either way the receiver answers `Y` if this ID is allowed to send files, or `N` if not.
+If it doesn't know the ID yet it asks its owner, who has 2 minutes, and remembers a yes.
+Hanging up withdraws the question. After a no, QuickFS refuses the device for 30 seconds
+without asking again.
+
+After `N`, or `Y` to an `A`, the conversation is over. After `Y` to an `O`, the transfer
+starts. The sender must not send anything else before it has the answer.
 
 ## Transferring
 
@@ -64,15 +68,19 @@ Each decrypted message is one byte for its kind, then a body of up to 65,518 byt
 
 | Kind | From | Body |
 | --- | --- | --- |
+| `A` ask | sender | empty |
 | `O` offer | sender | `u64` number of files, `u64` total bytes. For showing progress only |
 | `F` file | sender | `u8` flags, `u64` size, `u64` modification time in Unix seconds (0 if unknown), path |
 | `D` data | sender | the next bytes of the current file |
 | `E` end | sender | empty |
+| `Y` yes | receiver | empty |
+| `N` no | receiver | empty |
 | `S` saved | receiver | empty |
 | `X` abort | either | the reason, to show to the user |
 
-The sender sends one `O`, then an `F` for each file followed by exactly as many bytes
-of `D` as it announced, then `E`. The receiver answers `S` once everything is on disk.
+Once its offer is accepted, the sender sends an `F` for each file, followed by exactly as
+many bytes of `D` as it announced, and an `E` at the end. The receiver answers `S` once
+everything is on disk.
 Before that it only speaks to abort, so a sender should look out for `X` now and then.
 
 Flags: `1` the file is executable, `2` this is a folder (size 0, no data).

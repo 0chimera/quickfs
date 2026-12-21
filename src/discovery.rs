@@ -1,8 +1,8 @@
 //! Finding devices on the local network with mDNS (Bonjour).
 
-use crate::Result;
 use crate::id::DeviceId;
-use mdns_sd::{IfKind, ServiceDaemon, ServiceEvent, ServiceInfo};
+use crate::{Result, printable};
+use mdns_sd::{IfKind, ResolvedService, ServiceDaemon, ServiceEvent, ServiceInfo};
 use std::collections::HashMap;
 use std::net::{SocketAddr, SocketAddrV4};
 use std::sync::{Arc, Mutex};
@@ -11,41 +11,53 @@ use std::time::Duration;
 const SERVICE: &str = "_quickfs._tcp.local.";
 /// Seconds others keep listing a device that vanished without saying goodbye.
 const TTL: u32 = 60;
+/// Anyone can announce devices, so don't let the list grow forever.
+const MAX_PEERS: usize = 200;
+
+/// A device on this network that is ready to receive.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Peer {
+    pub id: DeviceId,
+    /// What the device calls itself. Not proof of anything: only the ID is.
+    pub name: String,
+    pub addresses: Vec<SocketAddr>,
+}
+
+type Peers = Arc<Mutex<HashMap<DeviceId, Peer>>>;
 
 pub struct Network {
     /// `None` when multicast isn't available; saved addresses still work then.
     daemon: Option<ServiceDaemon>,
-    /// Where each announced [`DeviceId::tag`] can be reached.
-    found: Arc<Mutex<HashMap<String, Vec<SocketAddr>>>>,
+    peers: Peers,
 }
 
 impl Network {
-    /// Starts listening for devices in the background.
+    /// Starts looking for devices in the background, and keeps doing so.
     pub fn join() -> Self {
-        let found = Arc::new(Mutex::new(HashMap::new()));
-        let daemon = Self::browse(found.clone()).ok();
-        Self { daemon, found }
+        let peers = Peers::default();
+        let daemon = Self::browse(peers.clone()).ok();
+        Self { daemon, peers }
     }
 
-    fn browse(found: Arc<Mutex<HashMap<String, Vec<SocketAddr>>>>) -> Result<ServiceDaemon> {
+    fn browse(peers: Peers) -> Result<ServiceDaemon> {
         let daemon = ServiceDaemon::new()?;
         daemon.disable_interface(IfKind::IPv6)?;
         let events = daemon.browse(SERVICE)?;
         std::thread::spawn(move || {
             while let Ok(event) = events.recv() {
+                let mut peers = peers.lock().unwrap();
                 match event {
                     ServiceEvent::ServiceResolved(service) => {
-                        let port = service.get_port();
-                        let addresses = service
-                            .get_addresses_v4()
-                            .into_iter()
-                            .map(|ip| SocketAddrV4::new(ip, port).into())
-                            .collect();
-                        let tag = tag_of(service.get_fullname());
-                        found.lock().unwrap().insert(tag, addresses);
+                        if let Some(peer) = read_peer(&service)
+                            && (peers.len() < MAX_PEERS || peers.contains_key(&peer.id))
+                        {
+                            peers.insert(peer.id, peer);
+                        }
                     }
                     ServiceEvent::ServiceRemoved(_, name) => {
-                        found.lock().unwrap().remove(&tag_of(&name));
+                        if let Some(id) = id_of(&name) {
+                            peers.remove(&id);
+                        }
                     }
                     _ => {}
                 }
@@ -54,14 +66,15 @@ impl Network {
         Ok(daemon)
     }
 
-    /// Lets devices that know `id` find this one.
-    pub fn announce(&self, id: DeviceId, port: u16) -> Result<()> {
+    /// Shows this device to others on the network.
+    pub fn announce(&self, id: DeviceId, name: &str, port: u16) -> Result<()> {
         let Some(daemon) = &self.daemon else { return Ok(()) };
-        let tag = id.tag();
-        let host = format!("{tag}.local.");
+        let instance = id.to_string();
+        let host = format!("{}.local.", instance.to_lowercase());
+        let details = [("name", crate::wire::short_name(name))];
         let mut service =
-            ServiceInfo::new(SERVICE, &tag, &host, "", port, None)?.enable_addr_auto();
-        // The tag is already unique, and must not be renamed.
+            ServiceInfo::new(SERVICE, &instance, &host, "", port, &details[..])?.enable_addr_auto();
+        // The ID is already unique, and must not be renamed.
         service.set_requires_probe(false);
         service.set_host_ttl(TTL)?;
         service.set_other_ttl(TTL)?;
@@ -69,10 +82,16 @@ impl Network {
         Ok(())
     }
 
-    /// Where a device was last seen. Empty when it isn't around.
+    /// Every device around right now, by name. Includes this one if announced.
+    pub fn peers(&self) -> Vec<Peer> {
+        let mut peers: Vec<_> = self.peers.lock().unwrap().values().cloned().collect();
+        peers.sort_by_key(|peer| (peer.name.to_lowercase(), peer.id.to_string()));
+        peers
+    }
+
+    /// Where a device can be reached. Empty when it isn't around.
     pub fn addresses(&self, id: DeviceId) -> Vec<SocketAddr> {
-        let found = self.found.lock().unwrap();
-        found.get(&id.tag()).cloned().unwrap_or_default()
+        self.peers.lock().unwrap().get(&id).map(|peer| peer.addresses.clone()).unwrap_or_default()
     }
 
     /// Says goodbye, so other devices see this one leave right away.
@@ -89,6 +108,19 @@ impl Drop for Network {
     }
 }
 
-fn tag_of(name: &str) -> String {
-    name.split('.').next().unwrap_or_default().to_lowercase()
+fn read_peer(service: &ResolvedService) -> Option<Peer> {
+    let id = id_of(service.get_fullname())?;
+    let name = printable(service.get_property_val_str("name").unwrap_or_default());
+    let port = service.get_port();
+    let addresses =
+        service.get_addresses_v4().into_iter().map(|ip| SocketAddrV4::new(ip, port).into());
+    Some(Peer {
+        id,
+        name: if name.trim().is_empty() { id.to_string() } else { name },
+        addresses: addresses.collect(),
+    })
+}
+
+fn id_of(service: &str) -> Option<DeviceId> {
+    service.split('.').next()?.parse().ok()
 }

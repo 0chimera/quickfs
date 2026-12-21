@@ -32,9 +32,10 @@ pub fn human_bytes(bytes: u64) -> String {
 }
 
 /// Names and paths come from other devices, so strip anything that could
-/// drive a terminal or break a one-line label.
+/// drive a terminal, break a one-line label or make text read backwards.
 pub fn printable(text: &str) -> String {
-    text.chars().filter(|c| !c.is_control()).collect()
+    let reorders = |c| matches!(c, '\u{200e}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+    text.chars().filter(|c| !c.is_control() && !reorders(*c)).collect()
 }
 
 #[cfg(test)]
@@ -53,5 +54,6 @@ mod tests {
     #[test]
     fn control_characters_are_dropped() {
         assert_eq!(printable("a\x1b[31mb\nc"), "a[31mbc");
+        assert_eq!(printable("a\u{202e}cba"), "acba");
     }
 }

@@ -1,7 +1,7 @@
 //! The encrypted channel between two devices.
 //!
-//! Noise `XXpsk0` over TCP. The pre-shared key is derived from the receiving
-//! device's ID, so someone who doesn't have the ID gets no answer at all.
+//! Noise `XX` over TCP. Both sides prove their ID during the handshake. What a
+//! device may do after that is up to the receiver: see [`crate::receive`].
 
 use crate::config::Config;
 use crate::id::DeviceId;
@@ -9,13 +9,16 @@ use crate::{Result, printable};
 use snow::{Builder, HandshakeState, TransportState};
 use std::io::{ErrorKind, Read, Write};
 use std::net::TcpStream;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
-const PATTERN: &str = "Noise_XXpsk0_25519_ChaChaPoly_SHA256";
-const PROLOGUE: &[u8] = b"quickfs/1";
+const PATTERN: &str = "Noise_XX_25519_ChaChaPoly_SHA256";
+const PROLOGUE: &[u8] = b"quickfs/2";
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a transfer may stall before it counts as dead.
 const STALL_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long someone has to answer when a device asks for permission.
+pub const ANSWER_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Largest message Noise allows, and what fits in it next to the 16 byte tag.
 const MAX_FRAME: usize = 65535;
@@ -43,7 +46,9 @@ impl Keypair {
 #[derive(Clone, Copy, PartialEq, Debug)]
 #[repr(u8)]
 pub enum Kind {
-    /// Sender: file count and total bytes about to be sent.
+    /// Sender: may I send you files? Answered with `Yes` or `No`.
+    Ask = b'A',
+    /// Sender: file count and total bytes about to be sent. Also answered.
     Offer = b'O',
     /// Sender: a file or folder; its content follows as `Data`.
     File = b'F',
@@ -51,6 +56,10 @@ pub enum Kind {
     Data = b'D',
     /// Sender: that was everything.
     End = b'E',
+    /// Receiver: go ahead.
+    Yes = b'Y',
+    /// Receiver: this device isn't allowed to send files here.
+    No = b'N',
     /// Receiver: everything is saved.
     Saved = b'S',
     /// Either side: giving up, with a reason to show the user.
@@ -59,7 +68,8 @@ pub enum Kind {
 
 impl Kind {
     fn from_byte(byte: u8) -> Result<Self> {
-        [Self::Offer, Self::File, Self::Data, Self::End, Self::Saved, Self::Abort]
+        use Kind::*;
+        [Ask, Offer, File, Data, End, Yes, No, Saved, Abort]
             .into_iter()
             .find(|kind| *kind as u8 == byte)
             .ok_or_else(|| "The other device sent something this version doesn't understand".into())
@@ -82,8 +92,7 @@ impl Channel {
     /// it is `target`.
     pub fn connect(mut stream: TcpStream, me: &Config, target: DeviceId) -> Result<Self> {
         prepare(&stream)?;
-        let psk = target.psk();
-        let mut noise = builder(me, &psk)?.build_initiator()?;
+        let mut noise = builder(me)?.build_initiator()?;
         write_handshake(&mut stream, &mut noise, b"")?;
         let peer_name = read_handshake(&mut stream, &mut noise)?;
         // Check before the last step, which tells the other side who we are.
@@ -97,8 +106,7 @@ impl Channel {
     /// Opens a channel as the receiving side.
     pub fn accept(mut stream: TcpStream, me: &Config) -> Result<Self> {
         prepare(&stream)?;
-        let psk = me.id.psk();
-        let mut noise = builder(me, &psk)?.build_responder()?;
+        let mut noise = builder(me)?.build_responder()?;
         read_handshake(&mut stream, &mut noise)?;
         write_handshake(&mut stream, &mut noise, short_name(&me.name).as_bytes())?;
         let peer_name = read_handshake(&mut stream, &mut noise)?;
@@ -160,20 +168,54 @@ impl Channel {
         Ok(!matches!(peeked, Err(e) if e.kind() == ErrorKind::WouldBlock))
     }
 
+    /// Asks for permission to send files, now and in the future.
+    pub fn ask(&mut self, cancel: &AtomicBool, waiting: impl FnOnce()) -> Result<Option<bool>> {
+        self.send(Kind::Ask, &[])?;
+        self.answer(cancel, waiting)
+    }
+
+    /// Waits until a person on the other side said yes or no. `waiting` is
+    /// called if that takes more than a moment. `None` if `cancel` was set.
+    pub fn answer(&mut self, cancel: &AtomicBool, waiting: impl FnOnce()) -> Result<Option<bool>> {
+        let asked = Instant::now();
+        let mut waiting = Some(waiting);
+        while !self.has_incoming()? {
+            if cancel.load(Ordering::Relaxed) {
+                return Ok(None);
+            }
+            if asked.elapsed() > ANSWER_TIMEOUT {
+                return Err(format!("{} didn't answer", self.peer_name).into());
+            }
+            if asked.elapsed() > Duration::from_millis(300)
+                && let Some(waiting) = waiting.take()
+            {
+                waiting();
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        match self.receive()? {
+            (Kind::Yes, _) => Ok(Some(true)),
+            (Kind::No, _) => Ok(Some(false)),
+            (Kind::Abort, reason) => Err(format!(
+                "The other device stopped: {}",
+                printable(&String::from_utf8_lossy(reason))
+            )
+            .into()),
+            _ => Err("The other device sent something unexpected".into()),
+        }
+    }
+
     /// Tells the other side why we're giving up, then makes sure it had a
     /// chance to read that: closing with unread data would discard it.
     pub fn abort(mut self, reason: &str) {
-        let mut end = reason.len().min(1000);
-        while !reason.is_char_boundary(end) {
-            end -= 1;
-        }
-        if self.send(Kind::Abort, &reason.as_bytes()[..end]).is_err() {
+        let reason = &reason[..reason.floor_char_boundary(1000)];
+        if self.send(Kind::Abort, reason.as_bytes()).is_err() {
             return;
         }
         let _ = self.stream.shutdown(std::net::Shutdown::Write);
         let _ = self.stream.set_read_timeout(Some(Duration::from_secs(2)));
-        let give_up = std::time::Instant::now() + Duration::from_secs(10);
-        while std::time::Instant::now() < give_up {
+        let give_up = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < give_up {
             if !matches!(self.stream.read(&mut self.frame), Ok(1..)) {
                 break;
             }
@@ -189,11 +231,8 @@ fn prepare(stream: &TcpStream) -> Result<()> {
     Ok(())
 }
 
-fn builder<'a>(me: &'a Config, psk: &'a [u8; 32]) -> Result<Builder<'a>> {
-    Ok(Builder::new(PATTERN.parse()?)
-        .local_private_key(&me.key.private)?
-        .prologue(PROLOGUE)?
-        .psk(0, psk)?)
+fn builder(me: &Config) -> Result<Builder<'_>> {
+    Ok(Builder::new(PATTERN.parse()?).local_private_key(&me.key.private)?.prologue(PROLOGUE)?)
 }
 
 fn write_handshake(stream: &mut TcpStream, noise: &mut HandshakeState, body: &[u8]) -> Result<()> {
@@ -228,9 +267,9 @@ fn remote_id(noise: &HandshakeState) -> Result<DeviceId> {
     Ok(DeviceId::from_public_key(key))
 }
 
-/// Device names have to fit in a handshake message.
-fn short_name(name: &str) -> String {
-    name.chars().take(64).collect()
+/// Device names have to fit in a handshake message and in an announcement.
+pub fn short_name(name: &str) -> &str {
+    &name[..name.floor_char_boundary(200)]
 }
 
 fn lost(error: std::io::Error) -> crate::Error {

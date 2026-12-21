@@ -1,8 +1,8 @@
 [package]
 name = "quickfs"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
-rust-version = "1.89"
+rust-version = "1.91"
 description = "Send files of any size straight to another device on your network"
 
 [features]
@@ -21,7 +21,7 @@ path = "src/bin/quickfs.rs"
 
 [[bin]]
 name = "quickfs-gui"
-path = "src/bin/quickfs-gui.rs"
+path = "src/bin/quickfs-gui/main.rs"
 required-features = ["gui"]
 
 [dependencies]

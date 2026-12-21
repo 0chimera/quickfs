@@ -1,8 +1,8 @@
 //! Device IDs.
 //!
 //! An ID is the first 60 bits of a hash of the device's public key, so a device
-//! cannot claim an ID it does not own. It is also the only thing you need to
-//! reach a device, which is why it is never broadcast: see [`DeviceId::tag`].
+//! cannot claim an ID it does not own. IDs are not secret: knowing one lets you
+//! ask a device for permission, nothing more.
 
 use crate::Result;
 use sha2::{Digest, Sha256};
@@ -16,34 +16,16 @@ const LEN: usize = 12;
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct DeviceId([u8; LEN]);
 
-fn hash(label: &str, data: &[u8]) -> [u8; 32] {
-    let mut hasher = Sha256::new();
-    hasher.update(label.as_bytes());
-    hasher.update(data);
-    hasher.finalize().into()
-}
-
 impl DeviceId {
     pub fn from_public_key(key: &[u8]) -> Self {
-        let digest = hash("quickfs/1 id", key);
+        let digest: [u8; 32] =
+            Sha256::new().chain_update("quickfs/1 id").chain_update(key).finalize().into();
         let bits = u64::from_be_bytes(digest[..8].try_into().unwrap());
         let mut out = [0; LEN];
         for (i, char) in out.iter_mut().enumerate() {
             *char = ALPHABET[(bits >> (59 - 5 * i)) as usize & 31];
         }
         Self(out)
-    }
-
-    /// Name this device is announced under on the network. Anyone who has the
-    /// ID can work it out; nobody can get back from it to the ID.
-    pub fn tag(&self) -> String {
-        let digest = hash("quickfs/1 tag", &self.0);
-        digest[..10].iter().map(|b| format!("{b:02x}")).collect()
-    }
-
-    /// Key mixed into the handshake, proving the sender was given the ID.
-    pub fn psk(&self) -> [u8; 32] {
-        hash("quickfs/1 psk", &self.0)
     }
 }
 
@@ -110,12 +92,5 @@ mod tests {
         for bad in ["", "ABCD", "ABCD-EFGH-JKMN-P", "ABCD-EFGH-JKM!", "ABCD-EFGH-JKMÉ"] {
             assert!(bad.parse::<DeviceId>().is_err(), "{bad}");
         }
-    }
-
-    #[test]
-    fn tag_and_psk_do_not_contain_the_id() {
-        let id = DeviceId::from_public_key(&[1; 32]);
-        assert_eq!(id.tag().len(), 20);
-        assert_ne!(id.psk(), DeviceId::from_public_key(&[2; 32]).psk());
     }
 }

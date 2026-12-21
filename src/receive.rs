@@ -1,28 +1,47 @@
 //! Accepting files from other devices.
 //!
+//! The first time a device wants to send something, someone here has to say
+//! yes. Until then nothing it sends is even read.
+//!
 //! A transfer is written to a hidden folder inside the download folder. Each
 //! file or folder moves into place once it is complete, so nothing half
 //! finished ever shows up, and existing files are never overwritten.
 
 use crate::config::Config;
 use crate::discovery::Network;
+use crate::id::DeviceId;
 use crate::send::{EXECUTABLE, FOLDER};
-use crate::wire::{Channel, Kind};
+use crate::wire::{ANSWER_TIMEOUT, Channel, Kind};
 use crate::{Result, printable};
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{ErrorKind, Write};
 use std::net::{Ipv4Addr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_CONNECTIONS: usize = 64;
 const TEMPORARY: &str = ".quickfs-";
+/// Questions waiting for an answer at once. More are refused, so that nobody
+/// can bury this device in them.
+const MAX_QUESTIONS: usize = 3;
+/// How long a device that got a no is refused without asking again.
+const QUIET_TIME: Duration = Duration::from_secs(30);
 
 #[derive(Debug)]
 pub enum Event {
+    /// May this device send files here? Say so through `answer`. A yes is
+    /// remembered.
+    Asked {
+        id: DeviceId,
+        name: String,
+        answer: mpsc::Sender<bool>,
+    },
+    /// The device that asked is gone, so the question is moot.
+    Withdrawn,
     Started {
         from: String,
         files: u64,
@@ -54,15 +73,14 @@ pub fn start(config: Config, network: &Network, handler: Handler) -> Result<()> 
             crate::Error::from(format!("Can't listen on port {}: {e}", config.port))
         }
     })?;
-    fs::create_dir_all(&config.downloads)
-        .map_err(|e| format!("Can't use {}: {e}", config.downloads.display()))?;
     // Holding the port means no transfer is running, so these are left over
     // from a crash.
-    remove_leftovers(&config.downloads);
-    network.announce(config.id, config.port)?;
+    remove_leftovers(&config.current_downloads());
+    network.announce(config.id, &config.name, config.port)?;
 
     let config = Arc::new(config);
     let open = Arc::new(AtomicUsize::new(0));
+    let gate = Arc::new(Gate::default());
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(stream) = stream else {
@@ -74,11 +92,11 @@ pub fn start(config: Config, network: &Network, handler: Handler) -> Result<()> 
                 continue;
             }
             let slot = Slot::take(&open);
-            let (config, handler) = (config.clone(), handler.clone());
+            let (config, handler, gate) = (config.clone(), handler.clone(), gate.clone());
             std::thread::spawn(move || {
                 let _slot = slot;
                 if let Ok(channel) = Channel::accept(stream, &config) {
-                    receive(channel, &config, &handler);
+                    receive(channel, &config, &handler, &gate);
                 }
             });
         }
@@ -101,24 +119,89 @@ impl Drop for Slot {
     }
 }
 
-fn receive(mut channel: Channel, config: &Config, handler: &Handler) {
+/// Lets a device in if it is allowed, or if someone here says so now.
+#[derive(Default)]
+struct Gate {
+    questions: Arc<AtomicUsize>,
+    refused: Mutex<HashMap<DeviceId, Instant>>,
+}
+
+impl Gate {
+    fn admits(&self, channel: &Channel, config: &Config, name: &str, emit: &dyn Fn(Event)) -> bool {
+        let id = channel.peer;
+        if config.is_allowed(id) {
+            return true;
+        }
+        {
+            let mut refused = self.refused.lock().unwrap();
+            refused.retain(|_, since| since.elapsed() < QUIET_TIME);
+            if refused.contains_key(&id) || self.questions.load(Ordering::Relaxed) >= MAX_QUESTIONS
+            {
+                return false;
+            }
+        }
+        let _slot = Slot::take(&self.questions);
+        let (answer, answered) = mpsc::channel();
+        emit(Event::Asked { id, name: name.to_string(), answer });
+        let asked = Instant::now();
+        loop {
+            match answered.recv_timeout(Duration::from_millis(100)) {
+                Ok(true) => {
+                    let _ = config.allow(id, name);
+                    return true;
+                }
+                Ok(false) => {
+                    self.refused.lock().unwrap().insert(id, Instant::now());
+                    return false;
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => return false,
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
+            // It has nothing to say before it gets an answer, except goodbye.
+            let gone = channel.has_incoming().unwrap_or(true);
+            if gone || asked.elapsed() > ANSWER_TIMEOUT {
+                emit(Event::Withdrawn);
+                return false;
+            }
+        }
+    }
+}
+
+fn receive(mut channel: Channel, config: &Config, handler: &Handler, gate: &Gate) {
     static NEXT: AtomicU64 = AtomicU64::new(0);
 
-    // Hanging up right after the handshake is how devices check on each other.
-    let Ok((Kind::Offer, offer)) = channel.receive() else { return };
-    let Some((files, total)) = parse_offer(offer) else { return };
+    let offer = match channel.receive() {
+        Ok((Kind::Offer, body)) => match parse_offer(body) {
+            Some(offer) => Some(offer),
+            None => return,
+        },
+        Ok((Kind::Ask, _)) => None,
+        // Hanging up right after the handshake is how devices check on each other.
+        _ => return,
+    };
 
     let transfer = NEXT.fetch_add(1, Ordering::Relaxed);
     let emit = |event| handler(transfer, event);
     let known = config.devices().unwrap_or_default();
     let known = known.into_iter().find(|d| d.id == channel.peer);
-    let from = known.map_or_else(|| channel.peer_name.clone(), |d| d.name);
+    let from = match known {
+        Some(device) => device.name,
+        None if channel.peer_name.trim().is_empty() => channel.peer.to_string(),
+        None => channel.peer_name.clone(),
+    };
+
+    let answer = if gate.admits(&channel, config, &from, &emit) { Kind::Yes } else { Kind::No };
+    if channel.send(answer, &[]).is_err() || answer == Kind::No {
+        return;
+    }
+    let Some((files, total)) = offer else { return };
     emit(Event::Started { from, files, total });
 
-    let mut inbox = match Inbox::create(&config.downloads) {
+    let downloads = config.current_downloads();
+    let mut inbox = match Inbox::create(&downloads) {
         Ok(inbox) => inbox,
         Err(e) => {
-            let reason = format!("Can't write to {}: {e}", config.downloads.display());
+            let reason = format!("Can't write to {}: {e}", downloads.display());
             channel.abort(&reason);
             return emit(Event::Failed { reason });
         }

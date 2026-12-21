@@ -1,5 +1,6 @@
-//! What QuickFS keeps on disk: this device's key, its settings and the devices
-//! you saved. Three small text files in the user's config folder.
+//! What QuickFS keeps on disk: this device's key, its settings, the devices you
+//! saved and the ones allowed to send files here. Small text files in the
+//! user's config folder.
 
 use crate::id::DeviceId;
 use crate::{DEFAULT_PORT, Result, printable, wire};
@@ -50,12 +51,27 @@ impl Config {
                 .unwrap_or_else(|| PathBuf::from(".")),
             folder,
         };
-        for line in config.read("settings")?.lines() {
+        config.load_settings()?;
+        Ok(config)
+    }
+
+    fn load_settings(&mut self) -> Result<()> {
+        for line in self.read("settings")?.lines() {
             if let Some((key, value)) = line.split_once('=') {
-                config.apply(key.trim(), value.trim())?;
+                self.apply(key.trim(), value.trim())?;
             }
         }
-        Ok(config)
+        Ok(())
+    }
+
+    /// Where received files go right now, even if that was changed by another
+    /// QuickFS program since this one started.
+    pub fn current_downloads(&self) -> PathBuf {
+        let mut latest = self.clone();
+        match latest.load_settings() {
+            Ok(()) => latest.downloads,
+            Err(_) => self.downloads.clone(),
+        }
     }
 
     fn apply(&mut self, key: &str, value: &str) -> Result<()> {
@@ -73,19 +89,18 @@ impl Config {
         Ok(())
     }
 
-    /// Changes a setting (`name`, `port` or `folder`) and saves all of them.
+    /// Changes and saves a setting: `name`, `port` or `folder`.
     pub fn set(&mut self, key: &str, value: &str) -> Result<()> {
         if value.contains('\n') {
             return Err("Settings can't contain line breaks".into());
         }
         self.apply(key, value)?;
-        let text = format!(
-            "name={}\nport={}\nfolder={}\n",
-            self.name,
-            self.port,
-            self.downloads.display()
-        );
-        self.write("settings", &text)
+        let prefix = format!("{key}=");
+        let settings = self.read("settings")?;
+        let mut lines: Vec<_> = settings.lines().filter(|l| !l.starts_with(&prefix)).collect();
+        let line = prefix.clone() + value;
+        lines.push(&line);
+        self.write("settings", &(lines.join("\n") + "\n"))
     }
 
     pub fn devices(&self) -> Result<Vec<Device>> {
@@ -140,6 +155,41 @@ impl Config {
             }
             _ => Err(format!("No saved device is called \"{query}\"").into()),
         }
+    }
+
+    /// Devices that may send files here.
+    pub fn allowed(&self) -> Result<Vec<(DeviceId, String)>> {
+        Ok(self
+            .read("allowed")?
+            .lines()
+            .filter_map(|line| {
+                let (id, name) = line.split_once('\t')?;
+                Some((id.parse().ok()?, name.to_string()))
+            })
+            .collect())
+    }
+
+    pub fn is_allowed(&self, id: DeviceId) -> bool {
+        self.allowed().is_ok_and(|allowed| allowed.iter().any(|(other, _)| *other == id))
+    }
+
+    pub fn allow(&self, id: DeviceId, name: &str) -> Result<()> {
+        let mut allowed = self.allowed()?;
+        allowed.retain(|(other, _)| *other != id);
+        allowed.push((id, name.to_string()));
+        self.write_allowed(&allowed)
+    }
+
+    pub fn disallow(&self, id: DeviceId) -> Result<()> {
+        let mut allowed = self.allowed()?;
+        allowed.retain(|(other, _)| *other != id);
+        self.write_allowed(&allowed)
+    }
+
+    fn write_allowed(&self, allowed: &[(DeviceId, String)]) -> Result<()> {
+        let text: String =
+            allowed.iter().map(|(id, name)| format!("{id}\t{}\n", printable(name))).collect();
+        self.write("allowed", &text)
     }
 
     fn write_devices(&self, devices: &[Device]) -> Result<()> {
@@ -250,6 +300,18 @@ mod tests {
         assert_eq!(again.find_device("LAPTOP").unwrap().address, device.address);
         assert_eq!(again.find_device(&device.id.to_string()).unwrap().name, "Laptop");
         assert!(again.save_device(Device { id: again.id, ..device.clone() }).is_err());
+
+        assert!(!again.is_allowed(device.id));
+        config.allow(device.id, "Laptop").unwrap();
+        config.allow(device.id, "Laptop 2").unwrap();
+        assert!(again.is_allowed(device.id));
+        assert_eq!(again.allowed().unwrap(), [(device.id, "Laptop 2".to_string())]);
+        again.disallow(device.id).unwrap();
+        assert!(!config.is_allowed(device.id));
+
+        config.set("folder", "/somewhere/else").unwrap();
+        assert_eq!(again.current_downloads(), Path::new("/somewhere/else"));
+        assert_ne!(again.downloads, Path::new("/somewhere/else"));
 
         again.remove_device(device.id).unwrap();
         assert!(again.find_device("laptop").is_err());
