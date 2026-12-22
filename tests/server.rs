@@ -1,7 +1,7 @@
 //! Devices that only know each other through a server of their own.
 
 use quickfs::client::Status;
-use quickfs::config::{Config, Device, Member, Pending};
+use quickfs::config::{Config, Device, Member, Pending, Role};
 use quickfs::discovery::Network;
 use quickfs::internet::Internet;
 use quickfs::letters::LetterId;
@@ -96,12 +96,18 @@ fn network(config: &Config) -> Network {
 }
 
 fn online(config: &Config) -> Node {
-    let network = network(config);
+    let mut config = config.clone();
+    let network = network(&config);
     let (tx, events) = channel();
     let tx = Mutex::new(tx);
-    let handler = Arc::new(move |_, event| drop(tx.lock().unwrap().send(event)));
-    receive::start(config.clone(), &network, handler).unwrap();
-    Node { config: config.clone(), network, events }
+    let handler: receive::Handler = Arc::new(move |_, event| drop(tx.lock().unwrap().send(event)));
+    // Another test may have taken the port in the meantime. Others only need to
+    // know where the server is.
+    while let Err(e) = receive::start(config.clone(), &network, handler.clone()) {
+        assert!(config.role != Role::Server, "{e}");
+        config.port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    }
+    Node { config, network, events }
 }
 
 impl Node {
