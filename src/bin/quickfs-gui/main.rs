@@ -207,12 +207,16 @@ fn main() {
             repaint(&canvas);
         }
     }
-    window.hide();
+    // An updated one can only take its place in front if this one still is.
+    if next.is_none() {
+        window.hide();
+    }
     *tray.borrow_mut() = None;
     // Worker threads still hold on to the network, so say goodbye explicitly.
     network.leave();
     if let Some((program, hidden)) = next {
         instance::leave(&state.borrow().config);
+        instance::let_forward();
         if let Err(e) = update::start(&program, hidden) {
             dialog::alert_default(&format!("QuickFS was updated. Please start it again: {e}"));
         }

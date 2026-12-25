@@ -27,18 +27,23 @@ pub fn hand_over(config: &Config, quiet: bool) -> bool {
         let address = (Ipv4Addr::LOCALHOST, port.parse()?).into();
         let mut stream = TcpStream::connect_timeout(&address, PATIENCE)?;
         stream.set_read_timeout(Some(PATIENCE))?;
-        // Windows only lets the program in front hand that over.
-        #[cfg(windows)]
-        // SAFETY: this takes any number.
-        unsafe {
-            AllowSetForegroundWindow(u32::MAX);
-        }
+        let_forward();
         writeln!(stream, "{secret} {}", if quiet { "quiet" } else { "show" })?;
         let mut answer = String::new();
         stream.take(16).read_to_string(&mut answer)?;
         Ok(answer == "ok\n")
     };
     ask().unwrap_or(false)
+}
+
+/// Windows only lets a new window come to the front if the program that is
+/// there now agrees.
+pub fn let_forward() {
+    #[cfg(windows)]
+    // SAFETY: this takes any number.
+    unsafe {
+        AllowSetForegroundWindow(u32::MAX);
+    }
 }
 
 /// Makes room for another QuickFS that is about to start.
