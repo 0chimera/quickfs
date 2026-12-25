@@ -154,6 +154,9 @@ fn main() {
     } else {
         window.show();
         let _ = canvas.take_focus();
+        if told(update::IN_FRONT) {
+            instance::to_front(&window);
+        }
     }
 
     app::add_timeout3(1.0, {
@@ -166,14 +169,18 @@ fn main() {
         }
     });
 
-    // What to start once this has ended, and whether without its window.
+    // What to start once this has ended, and whether without its window or in
+    // front of all others.
     let mut next = None;
     while running.get() {
         // Unlike `app.wait`, this goes on without a window.
         let _ = app::wait_for(60.0);
         while let Ok(wish) = wished.try_recv() {
             match wish {
-                Wish::Open => bring_back(&mut window),
+                Wish::Open => {
+                    bring_back(&mut window);
+                    instance::to_front(&window);
+                }
                 Wish::Quit => running.set(!may_quit(&mut window, &state)),
             }
         }
@@ -191,7 +198,7 @@ fn main() {
         if let Update::Ready(program) = &state.borrow().update
             && !state.borrow().busy()
         {
-            next = Some((program.clone(), !window.shown()));
+            next = Some((program.clone(), !window.shown(), app::focus().is_some()));
             running.set(false);
         }
         loop {
@@ -207,17 +214,13 @@ fn main() {
             repaint(&canvas);
         }
     }
-    // An updated one can only take its place in front if this one still is.
-    if next.is_none() {
-        window.hide();
-    }
+    window.hide();
     *tray.borrow_mut() = None;
     // Worker threads still hold on to the network, so say goodbye explicitly.
     network.leave();
-    if let Some((program, hidden)) = next {
+    if let Some((program, hidden, in_front)) = next {
         instance::leave(&state.borrow().config);
-        instance::let_forward();
-        if let Err(e) = update::start(&program, hidden) {
+        if let Err(e) = update::start(&program, hidden, in_front) {
             dialog::alert_default(&format!("QuickFS was updated. Please start it again: {e}"));
         }
     }

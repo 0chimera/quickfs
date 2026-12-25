@@ -27,7 +27,12 @@ pub fn hand_over(config: &Config, quiet: bool) -> bool {
         let address = (Ipv4Addr::LOCALHOST, port.parse()?).into();
         let mut stream = TcpStream::connect_timeout(&address, PATIENCE)?;
         stream.set_read_timeout(Some(PATIENCE))?;
-        let_forward();
+        // Windows only lets the program in front hand that over.
+        #[cfg(windows)]
+        // SAFETY: this takes any number.
+        unsafe {
+            AllowSetForegroundWindow(u32::MAX);
+        }
         writeln!(stream, "{secret} {}", if quiet { "quiet" } else { "show" })?;
         let mut answer = String::new();
         stream.take(16).read_to_string(&mut answer)?;
@@ -36,13 +41,24 @@ pub fn hand_over(config: &Config, quiet: bool) -> bool {
     ask().unwrap_or(false)
 }
 
-/// Windows only lets a new window come to the front if the program that is
-/// there now agrees.
-pub fn let_forward() {
+/// Puts the window above all others, for when someone just asked for it.
+/// Elsewhere, showing it does that already.
+#[cfg_attr(not(windows), expect(unused_variables))]
+pub fn to_front(window: &fltk::window::Window) {
     #[cfg(windows)]
-    // SAFETY: this takes any number.
-    unsafe {
-        AllowSetForegroundWindow(u32::MAX);
+    {
+        use fltk::prelude::WindowExt;
+        let handle = window.raw_handle().cast();
+        // Not moved, not resized, not activated.
+        const AS_IT_IS: u32 = 0x13;
+        // SAFETY: the window is this thread's own and has been shown.
+        unsafe {
+            // Windows may refuse this one, even without saying so.
+            SetForegroundWindow(handle);
+            for above in [TOPMOST, NOT_TOPMOST] {
+                SetWindowPos(handle, above, 0, 0, 0, 0, AS_IT_IS);
+            }
+        }
     }
 }
 
@@ -89,4 +105,19 @@ pub fn listen(config: &Config, show: impl Fn() + Send + 'static) -> Result<()> {
 #[link(name = "user32")]
 unsafe extern "system" {
     fn AllowSetForegroundWindow(process: u32) -> i32;
+    fn SetForegroundWindow(window: *mut std::ffi::c_void) -> i32;
+    fn SetWindowPos(
+        window: *mut std::ffi::c_void,
+        above: isize,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        flags: u32,
+    ) -> i32;
 }
+
+#[cfg(windows)]
+const TOPMOST: isize = -1;
+#[cfg(windows)]
+const NOT_TOPMOST: isize = -2;

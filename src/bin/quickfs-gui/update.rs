@@ -18,6 +18,7 @@ pub const PAGE: &str = "https://github.com/0chimera/quickfs/releases/latest";
 
 /// Tells the new QuickFS that the old one may not be gone yet.
 pub const RESTARTED: &str = "--restarted";
+pub const IN_FRONT: &str = "--in-front";
 
 /// What the download for this system is called. Others have to update by hand.
 const DOWNLOAD: Option<&str> = if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
@@ -256,7 +257,8 @@ pub fn tidy() {
 }
 
 /// Starts the new version. This one has to end right after.
-pub fn start(program: &Path, hidden: bool) -> Result<()> {
+/// `in_front` says whether its window belongs there, if it isn't `hidden`.
+pub fn start(program: &Path, hidden: bool, in_front: bool) -> Result<()> {
     let mut command;
     if program.is_dir() {
         // An app, which should start like any other.
@@ -266,6 +268,7 @@ pub fn start(program: &Path, hidden: bool) -> Result<()> {
         command = Command::new(program);
     }
     command.arg(RESTARTED).args(hidden.then_some(crate::startup::QUIET));
+    command.args(in_front.then_some(IN_FRONT));
     command.spawn()?;
     Ok(())
 }
