@@ -116,6 +116,8 @@ pub enum OutcomeKind {
 pub enum Action {
     Reveal(PathBuf),
     Restore(Device),
+    /// Opens a page in the browser.
+    Browse(&'static str),
 }
 
 pub struct Notice {

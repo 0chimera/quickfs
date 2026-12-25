@@ -32,6 +32,11 @@ Download the file for your system from the
 
 `quickfs` is the command line version. Put it somewhere in your `PATH`.
 
+**Updates:** when there is a new version, a green **Update** button appears at the top of the
+window. It downloads the new version from here, checks it, replaces the old one and starts it.
+QuickFS looks for new versions when it starts and every few hours, unless **Reach devices
+anywhere** is off.
+
 For the iPhone, there is `QuickFS-iphone.ipa`. It isn't signed, so you have to sign it with
 your own Apple account before an iPhone takes it, for example with
 [Sideloadly](https://sideloadly.io) or [AltStore](https://altstore.io). It needs iOS 16 or
@@ -136,7 +141,8 @@ address and whether it's online, and can ask to send you files. So only give you
 people you trust with that.
 
 To stay on your own network, turn off **Reach devices anywhere** in the settings, or run
-`quickfs set internet off`. QuickFS then contacts nothing outside it.
+`quickfs set internet off`. QuickFS then contacts nothing outside it, not even to look for
+updates.
 
 If a device can already be reached some other way, such as a VPN or a forwarded port, you
 can add its address to the ID, like `7K3M-Q9XD-2VTA@100.64.0.7`.

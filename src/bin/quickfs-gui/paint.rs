@@ -1,7 +1,7 @@
 //! Where things are in the window, and what they look like.
 
 use crate::draw::*;
-use crate::state::{App, Field, Page};
+use crate::state::{App, Field, Page, Update};
 use fltk::draw;
 use fltk::prelude::*;
 use quickfs::client::Status;
@@ -41,6 +41,7 @@ pub enum Hit {
     Nothing,
     Settings,
     Network,
+    Update,
     Node(usize),
     CopyId,
     Row(usize),
@@ -65,6 +66,7 @@ pub enum Hit {
 pub struct Layout {
     settings: Area,
     network: Area,
+    update: Area,
     id: Area,
     /// Visible rows, starting with `App::first_row`.
     pub rows: Vec<Area>,
@@ -121,6 +123,7 @@ impl App {
         Layout {
             settings: Area { x: w - MARGIN - 26, y: 8, w: 34, h: 30 },
             network: Area { x: w - MARGIN - 58, y: 8, w: 32, h: 30 },
+            update: Area { x: w - MARGIN - 144, y: 11, w: 78, h: 23 },
             id: Area { x: 0, y: 34, w, h: 28 },
             rows: (0..visible).map(row).collect(),
             add,
@@ -167,6 +170,10 @@ impl App {
         }
         if self.page == Page::Devices && layout.network.holds(point) {
             return Hit::Network;
+        }
+        if self.page == Page::Devices && layout.update.holds(point) {
+            let available = matches!(self.update, Update::Available(_));
+            return if available { Hit::Update } else { Hit::Nothing };
         }
         if layout.id.holds(point) {
             return Hit::CopyId;
@@ -297,7 +304,21 @@ impl App {
             Page::Settings => "Settings",
             Page::Network => "Network",
         };
-        let name = fit(name, TEXT, 13, layout.network.x - MARGIN - 8);
+        let label = match &self.update {
+            _ if self.page != Page::Devices => None,
+            Update::None => None,
+            Update::Available(_) => Some("Update".into()),
+            Update::Coming(percent) if *percent < 100 => Some(format!("{percent}%")),
+            Update::Coming(_) => Some("Installing".into()),
+            Update::Ready(_) => Some("Waiting".into()),
+        };
+        let end = if label.is_some() { layout.update.x } else { layout.network.x };
+        if let Some(label) = label {
+            let area = &layout.update;
+            rounded(*area, theme.good, area.h / 2);
+            centered(&label, BOLD, 12, theme.surface, area, baseline(area, 12));
+        }
+        let name = fit(name, TEXT, 13, end - MARGIN - 8);
         text(&name, TEXT, 13, theme.muted, MARGIN, 26);
 
         text(&self.config.id.to_string(), MONO, 20, theme.ink, MARGIN, 54);

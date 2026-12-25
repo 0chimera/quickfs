@@ -4,11 +4,13 @@
 use crate::draw::Theme;
 use crate::paint::{Hit, SWITCHES};
 use crate::startup;
+use crate::update::{self, News, Release};
 use fltk::image::SvgImage;
-use quickfs::model::{Entry, Message, Model, Node, Row};
+use quickfs::model::{Action, Entry, Message, Model, Node, Notice, Row};
 use quickfs::receive::Event;
 use std::cell::RefCell;
 use std::ops::Deref;
+use std::path::PathBuf;
 use std::time::Instant;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -25,6 +27,17 @@ pub enum Field {
     Server,
 }
 
+/// How far a newer version is.
+#[derive(PartialEq)]
+pub enum Update {
+    None,
+    Available(Release),
+    /// In percent.
+    Coming(u64),
+    /// This program should be started instead, once nothing is running.
+    Ready(PathBuf),
+}
+
 pub struct App {
     /// Changed through [`App::change`] only.
     model: Model,
@@ -35,6 +48,7 @@ pub struct App {
     /// Someone can change that elsewhere, so this is only up to date when the
     /// settings are opened.
     pub starts_with_system: bool,
+    pub update: Update,
     pub page: Page,
     /// The first ones that aren't scrolled out of view.
     pub first_row: usize,
@@ -68,6 +82,7 @@ impl App {
             first_row: 0,
             first_line: 0,
             starts_with_system: startup::is_on(),
+            update: Update::None,
             hovered: None,
             editing: None,
             dragging: false,
@@ -102,6 +117,28 @@ impl App {
             self.change(|model| model.warn(e.to_string()));
         }
         self.starts_with_system = startup::is_on();
+    }
+
+    pub fn hear(&mut self, news: News) {
+        self.update = match news {
+            // Only one at a time.
+            News::Found(_) if !matches!(self.update, Update::None | Update::Available(_)) => return,
+            News::Found(release) => Update::Available(release),
+            News::Progress(percent) => Update::Coming(percent),
+            News::Installed(program) => {
+                if self.busy() {
+                    let text = "The update starts after this transfer".into();
+                    self.change(|model| model.say(text));
+                }
+                Update::Ready(program)
+            }
+            News::Failed(reason, release) => {
+                let action = Some(("Download", Action::Browse(update::PAGE)));
+                let notice = Notice { text: reason, failed: true, action };
+                self.change(|model| model.notice = Some(notice));
+                Update::Available(release)
+            }
+        }
     }
 
     /// Handles a message. True if it needs an answer.

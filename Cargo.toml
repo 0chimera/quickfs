@@ -12,7 +12,7 @@ members = ["ios/core"]
 default = ["gui"]
 gui = [
     "dep:fltk", "dep:ksni", "dep:tray-icon", "dep:windows-registry",
-    "dep:objc2", "dep:objc2-app-kit", "dep:objc2-foundation",
+    "dep:objc2", "dep:objc2-app-kit", "dep:objc2-foundation", "dep:reqwest", "dep:rustls",
 ]
 # Skips compiling FLTK by downloading a prebuilt copy, which nothing verifies.
 # Handy while developing, not for releases.
@@ -39,6 +39,9 @@ dirs = "7"
 getrandom = "0.4"
 gethostname = "1"
 fltk = { version = "1.5", optional = true }
+# For updates. iroh brings both anyway.
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "rustls-no-provider"], optional = true }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
 
 # iPhones don't let programs speak mDNS themselves, but do it for them.
 [target.'cfg(not(target_os = "ios"))'.dependencies]

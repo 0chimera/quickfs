@@ -41,6 +41,11 @@ pub fn hand_over(config: &Config, quiet: bool) -> bool {
     ask().unwrap_or(false)
 }
 
+/// Makes room for another QuickFS that is about to start.
+pub fn leave(config: &Config) {
+    let _ = fs::remove_file(file(config));
+}
+
 /// Calls `show` from another thread whenever someone opens QuickFS again.
 pub fn listen(config: &Config, show: impl Fn() + Send + 'static) -> Result<()> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;

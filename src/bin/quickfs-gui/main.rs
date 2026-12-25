@@ -10,6 +10,7 @@ mod paint;
 mod startup;
 mod state;
 mod tray;
+mod update;
 
 use draw::{BOLD, MONO, TEXT, baseline, text};
 use fltk::app;
@@ -20,14 +21,15 @@ use paint::{HEIGHT, Hit, WIDTH};
 use quickfs::config::{Config, Role};
 use quickfs::model::{Action, Model, Row};
 use quickfs::send;
-use state::{App, Field, Page};
+use state::{App, Field, Page, Update};
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::rc::Rc;
 use std::sync::mpsc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tray::{Tray, Wish};
+use update::News;
 
 fn main() {
     app::App::default();
@@ -46,7 +48,11 @@ fn main() {
         }
     };
 
-    let quiet = std::env::args().any(|arg| arg == startup::QUIET);
+    let told = |what| std::env::args().any(|arg| arg == what);
+    let quiet = told(startup::QUIET);
+    if told(update::RESTARTED) {
+        wait_for_port(config.port);
+    }
     if instance::hand_over(&config, quiet) {
         return;
     }
@@ -60,6 +66,16 @@ fn main() {
     // Without this, opening QuickFS again would just start another one.
     let _ = instance::listen(&config, move || show(Wish::Open));
     startup::refresh();
+    update::tidy();
+    let (reporter, news) = mpsc::channel();
+    let report = move |news| {
+        let _ = reporter.send(news);
+        app::awake();
+    };
+    std::thread::spawn({
+        let (config, report) = (config.clone(), report.clone());
+        move || look_for_updates(&config, &report)
+    });
 
     let model = Model::start(config, app::awake);
     let network = model.network.clone();
@@ -99,7 +115,12 @@ fn main() {
     canvas.handle({
         let state = state.clone();
         let mut entry = entry.clone();
-        move |canvas, event| handle(canvas, event, &state, &mut entry)
+        move |canvas, event| {
+            if event == Ui::Push && start_update(canvas, &state, &report) {
+                return true;
+            }
+            handle(canvas, event, &state, &mut entry)
+        }
     });
     // SAFETY: this is the thread that uses the display from now on.
     unsafe { app::open_display() };
@@ -145,6 +166,8 @@ fn main() {
         }
     });
 
+    // What to start once this has ended, and whether without its window.
+    let mut next = None;
     while running.get() {
         // Unlike `app.wait`, this goes on without a window.
         let _ = app::wait_for(60.0);
@@ -161,6 +184,16 @@ fn main() {
         }
         follow_tray();
         let mut changed = false;
+        while let Ok(news) = news.try_recv() {
+            changed = true;
+            state.borrow_mut().hear(news);
+        }
+        if let Update::Ready(program) = &state.borrow().update
+            && !state.borrow().busy()
+        {
+            next = Some((program.clone(), !window.shown()));
+            running.set(false);
+        }
         loop {
             let Some(message) = state.borrow().next() else { break };
             changed = true;
@@ -178,6 +211,63 @@ fn main() {
     *tray.borrow_mut() = None;
     // Worker threads still hold on to the network, so say goodbye explicitly.
     network.leave();
+    if let Some((program, hidden)) = next {
+        instance::leave(&state.borrow().config);
+        if let Err(e) = update::start(&program, hidden) {
+            dialog::alert_default(&format!("QuickFS was updated. Please start it again: {e}"));
+        }
+    }
+}
+
+/// The QuickFS that started this one needs a moment to end.
+fn wait_for_port(port: u16) {
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_secs(10)
+        && std::net::TcpListener::bind((std::net::Ipv4Addr::UNSPECIFIED, port)).is_err()
+    {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Now, and then every few hours, as QuickFS may run for weeks.
+fn look_for_updates(config: &Config, report: &impl Fn(News)) {
+    loop {
+        // Whoever keeps to their own network means it.
+        let hours = match config.latest().internet.then(update::check) {
+            Some(Ok(found)) => {
+                found.into_iter().for_each(|release| report(News::Found(release)));
+                6
+            }
+            // Probably offline.
+            _ => 1,
+        };
+        std::thread::sleep(Duration::from_secs(hours * 60 * 60));
+    }
+}
+
+/// Installs the new version if that's what was clicked.
+fn start_update(
+    canvas: &frame::Frame,
+    state: &Rc<RefCell<App>>,
+    report: &(impl Fn(News) + Clone + Send + 'static),
+) -> bool {
+    let mut app = state.borrow_mut();
+    let hit = app.hit(&app.layout(canvas.w(), canvas.h()), app::event_coords());
+    let release = match &app.update {
+        Update::Available(release) if hit == Hit::Update => release.clone(),
+        _ => return false,
+    };
+    app.update = Update::Coming(0);
+    repaint(canvas);
+    let report = report.clone();
+    std::thread::spawn(move || {
+        let done = update::install(&release, |percent| report(News::Progress(percent)));
+        report(match done {
+            Ok(program) => News::Installed(program),
+            Err(e) => News::Failed(e.to_string(), release),
+        });
+    });
+    true
 }
 
 /// Closes the window, but nothing else.
@@ -395,7 +485,8 @@ fn handle(
 /// focus: both make fltk call [`handle`] or paint the window.
 fn click(canvas: &frame::Frame, hit: Hit, state: &Rc<RefCell<App>>, entry: &mut input::Input) {
     match hit {
-        Hit::Nothing => {}
+        // Clicks on updates end up elsewhere.
+        Hit::Nothing | Hit::Update => {}
         Hit::Settings => {
             let mut app = state.borrow_mut();
             match app.page {
@@ -448,6 +539,7 @@ fn click(canvas: &frame::Frame, hit: Hit, state: &Rc<RefCell<App>>, entry: &mut 
             let action = notice.and_then(|notice| notice.action);
             match action {
                 Some((_, Action::Reveal(path))) => reveal(path),
+                Some((_, Action::Browse(page))) => browse(page),
                 Some((_, Action::Restore(device))) => {
                     state.borrow_mut().change(|model| model.restore(device));
                 }
@@ -503,6 +595,15 @@ fn choose(kind: dialog::NativeFileChooserType, start: Option<&Path>) -> Vec<Path
     }
     chooser.show();
     chooser.filenames().into_iter().filter(|path| !path.as_os_str().is_empty()).collect()
+}
+
+fn browse(page: &'static str) {
+    let program = match std::env::consts::OS {
+        "macos" => "open",
+        "windows" => "explorer",
+        _ => "xdg-open",
+    };
+    std::thread::spawn(move || Command::new(program).arg(page).status());
 }
 
 /// Shows a file in the system's file manager.
