@@ -807,8 +807,15 @@ impl Model {
     }
 
     pub fn toggle_internet(&mut self) {
-        let on = !self.config.internet;
-        if let Err(e) = self.config.set("internet", if on { "on" } else { "off" }) {
+        self.switch("internet", !self.config.internet);
+    }
+
+    pub fn toggle_tray(&mut self) {
+        self.switch("tray", !self.config.tray);
+    }
+
+    fn switch(&mut self, key: &str, on: bool) {
+        if let Err(e) = self.config.set(key, if on { "on" } else { "off" }) {
             self.warn(e.to_string());
         }
         self.refresh();

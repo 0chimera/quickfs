@@ -2,7 +2,8 @@
 //! pointer and the text field are doing.
 
 use crate::draw::Theme;
-use crate::paint::Hit;
+use crate::paint::{Hit, SWITCHES};
+use crate::startup;
 use fltk::image::SvgImage;
 use quickfs::model::{Entry, Message, Model, Node, Row};
 use quickfs::receive::Event;
@@ -31,10 +32,13 @@ pub struct App {
     pub gear: RefCell<Option<SvgImage>>,
     pub graph: RefCell<Option<SvgImage>>,
 
+    /// Someone can change that elsewhere, so this is only up to date when the
+    /// settings are opened.
+    pub starts_with_system: bool,
     pub page: Page,
     /// The first ones that aren't scrolled out of view.
     pub first_row: usize,
-    pub first_entry: usize,
+    pub first_line: usize,
     /// Row under the pointer.
     pub hovered: Option<usize>,
     /// The text field is open.
@@ -62,7 +66,8 @@ impl App {
             theme,
             page: Page::Devices,
             first_row: 0,
-            first_entry: 0,
+            first_line: 0,
+            starts_with_system: startup::is_on(),
             hovered: None,
             editing: None,
             dragging: false,
@@ -78,8 +83,25 @@ impl App {
         }
         // The lists may have become shorter.
         self.first_row = self.first_row.min(self.rows.len().saturating_sub(1));
-        self.first_entry = self.first_entry.min(self.entries.len().saturating_sub(1));
+        self.first_line = self.first_line.min(self.lines() - 1);
         result
+    }
+
+    /// How long the list at the end of the settings is: some switches come first.
+    pub fn lines(&self) -> usize {
+        SWITCHES.len() + self.entries.len()
+    }
+
+    pub fn open_settings(&mut self) {
+        self.starts_with_system = startup::is_on();
+        self.page = Page::Settings;
+    }
+
+    pub fn toggle_startup(&mut self) {
+        if let Err(e) = startup::switch(!self.starts_with_system) {
+            self.change(|model| model.warn(e.to_string()));
+        }
+        self.starts_with_system = startup::is_on();
     }
 
     /// Handles a message. True if it needs an answer.

@@ -1,4 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
-  <rect width="64" height="64" rx="14" fill="#dc2626"/>
-  <text x="32" y="32" dy="0.35em" text-anchor="middle" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="32" font-weight="600" fill="#ffffff">Q</text>
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 360 360">
+<title>express file</title>
+<rect width="360" height="360" rx="74" fill="#FF6B05"/>
+<g id="symbol-3" fill="#fff"><path d="M156 99a22 22 0 0 1 22-22h68v49a16 16 0 0 0 16 16h50v119a22 22 0 0 1-22 22H178a22 22 0 0 1-22-22ZM260 78v50h51Z"/><path stroke="white" stroke-width="21" stroke-linecap="round" d="M65 157h61m-78 45h78"/></g>
+<g id="anime-accent-3"><g stroke="#452927" fill="none" stroke-width="4.6" stroke-linecap="round"><path d="M190 230q10 18 21 0m46 0q11 18 21 0M223 244c-5 13 11 13 11 1 0 12 16 12 11-1"/><path stroke="#FF8CB3" stroke-width="6" d="M179 260l7-9m6 9 7-9m70 9 7-9m6 9 7-9"/></g></g>
 </svg>

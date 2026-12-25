@@ -11,7 +11,7 @@ use quickfs::model::{Entry, NodeKind, OutcomeKind, Question, Reach, Row, Sending
 use quickfs::receive::Wants;
 
 pub const WIDTH: i32 = 320;
-pub const HEIGHT: i32 = 500;
+pub const HEIGHT: i32 = 540;
 const MARGIN: i32 = 14;
 const HEADER: i32 = 72;
 const ROW: i32 = 36;
@@ -21,6 +21,19 @@ const MIN_DROP: i32 = 156;
 /// A line in the list of settings, and one about files that are pending.
 const LINE: i32 = 30;
 const PENDING_LINE: i32 = 24;
+
+/// The first lines of the list in the settings.
+pub const SWITCHES: [(Hit, &str); 2] = [
+    (Hit::Startup, "Start when you log in"),
+    (
+        Hit::Tray,
+        if cfg!(target_os = "macos") {
+            "Keep in menu bar when closed"
+        } else {
+            "Keep in tray when closed"
+        },
+    ),
+];
 
 /// What is under the pointer.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -43,6 +56,8 @@ pub enum Hit {
     Internet,
     Role(Role),
     Server,
+    Startup,
+    Tray,
     RemoveEntry(usize),
     TakeBack(LetterId),
 }
@@ -67,7 +82,7 @@ pub struct Layout {
     internet: Area,
     pub server: Area,
     /// Visible lines of the list on the settings page.
-    pub entries: Vec<Area>,
+    pub lines: Vec<Area>,
     /// Where devices are in the picture of the network, and how big.
     nodes: Vec<(i32, i32)>,
     radius: i32,
@@ -95,12 +110,12 @@ impl App {
         };
 
         // A server has no choice about the internet, but more to explain.
-        let (server, entries_top) = match self.config.role {
+        let (server, lines_top) = match self.config.role {
             Role::Client => (HEADER + 186, HEADER + 238),
             Role::Server => (HEADER + 136, HEADER + 224),
         };
-        let room = ((h - FOOTER - entries_top) / LINE).max(1) as usize;
-        let entries = (self.entries.len() - self.first_entry).min(room);
+        let room = ((h - FOOTER - lines_top) / LINE).max(1) as usize;
+        let list = (self.lines() - self.first_line).min(room);
         let role = |n| Area { x: w - MARGIN - 136 + n * 68, y: HEADER + 76, w: 68, h: 30 };
         let (nodes, radius) = self.place_nodes(w, h);
         Layout {
@@ -118,8 +133,8 @@ impl App {
             roles: [role(0), role(1)],
             internet: Area { x: MARGIN, y: HEADER + 116, w: inner, h: 42 },
             server: Area { x: MARGIN, y: server, w: inner, h: 42 },
-            entries: (0..entries)
-                .map(|n| Area { x: MARGIN, y: entries_top + n as i32 * LINE, w: inner, h: LINE })
+            lines: (0..list)
+                .map(|n| Area { x: MARGIN, y: lines_top + n as i32 * LINE, w: inner, h: LINE })
                 .collect(),
             nodes,
             radius,
@@ -163,11 +178,18 @@ impl App {
         }
         if self.page == Page::Settings {
             let role = layout.roles.iter().position(|area| area.holds(point));
-            return match row_at(&layout.entries) {
-                Some(n) if at_the_end(&layout.entries[n], 70) => {
-                    let index = self.first_entry + n;
+            return match row_at(&layout.lines) {
+                Some(n) => {
+                    let line = self.first_line + n;
+                    let Some(index) = line.checked_sub(SWITCHES.len()) else {
+                        return SWITCHES[line].0;
+                    };
                     match self.entries[index] {
-                        Entry::Allowed(..) | Entry::Member(..) => Hit::RemoveEntry(index),
+                        Entry::Allowed(..) | Entry::Member(..)
+                            if at_the_end(&layout.lines[n], 70) =>
+                        {
+                            Hit::RemoveEntry(index)
+                        }
                         _ => Hit::Nothing,
                     }
                 }
@@ -364,9 +386,16 @@ impl App {
             }
         }
 
-        for (n, line) in layout.entries.iter().enumerate() {
+        for (n, line) in layout.lines.iter().enumerate() {
             let y = baseline(line, 14);
-            match &self.entries[self.first_entry + n] {
+            let Some(index) = (self.first_line + n).checked_sub(SWITCHES.len()) else {
+                let (what, label) = SWITCHES[self.first_line + n];
+                let on = if what == Hit::Tray { self.config.tray } else { self.starts_with_system };
+                text(label, TEXT, 14, theme.ink, line.x, y);
+                switch(line.x + line.w - 38, line.y + 4, on, theme);
+                continue;
+            };
+            match &self.entries[index] {
                 Entry::Heading(title) => text(title, TEXT, 13, theme.muted, line.x, y),
                 Entry::Empty(what) => text(what, TEXT, 13, theme.ink, line.x, y),
                 Entry::Allowed(_, name) | Entry::Member(_, name) => {
@@ -377,11 +406,11 @@ impl App {
             }
         }
         // Shows that there is more to scroll to.
-        let (shown, all) = (layout.entries.len() as i32, self.entries.len() as i32);
+        let (shown, all) = (layout.lines.len() as i32, self.lines() as i32);
         if shown < all {
             let track =
-                Area { x: folder.x + folder.w + 5, y: layout.entries[0].y, w: 4, h: shown * LINE };
-            let y = track.y + track.h * self.first_entry as i32 / all;
+                Area { x: folder.x + folder.w + 5, y: layout.lines[0].y, w: 4, h: shown * LINE };
+            let y = track.y + track.h * self.first_line as i32 / all;
             rounded(Area { y, h: track.h * shown / all, ..track }, theme.line, 2);
         }
     }

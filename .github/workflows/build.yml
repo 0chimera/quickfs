@@ -37,6 +37,7 @@ jobs:
             ~/.cargo/registry
             target
           key: ${{ matrix.name }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: ${{ matrix.name }}-
 
       - name: Install Rust
         run: rustup toolchain install stable --profile minimal --component clippy && rustup default stable
@@ -60,6 +61,10 @@ jobs:
 
       - name: Lint
         run: cargo clippy --release --locked --all-targets -- -D warnings
+
+      # Includes a test that adds QuickFS to what starts with the system.
+      - name: Test the window's parts
+        run: cargo test --release --locked --bin quickfs-gui -- --include-ignored
 
       # What the iPhone app shares with the others also runs here, for less.
       - name: Test and lint the core of the iPhone app
@@ -94,6 +99,14 @@ jobs:
           if [ "$RUNNER_OS" = Linux ]; then run="xvfb-run -a"; fi
           $run target/release/quickfs-gui & pid=$!
           sleep 8
+          kill -0 $pid
+          # This one only shows the window of the other one.
+          $run target/release/quickfs-gui
+          kill -0 $pid
+          kill $pid
+          export QUICKFS_CONFIG="$RUNNER_TEMP/quickfs-2"
+          $run target/release/quickfs-gui --background & pid=$!
+          sleep 5
           kill -0 $pid
           kill $pid
 
@@ -147,6 +160,7 @@ jobs:
             target
             !target/ios*
           key: iphone-app-${{ hashFiles('Cargo.lock') }}
+          restore-keys: iphone-app-
 
       - name: Install Rust
         run: rustup toolchain install stable --profile minimal && rustup default stable

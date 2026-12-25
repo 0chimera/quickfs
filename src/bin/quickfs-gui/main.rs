@@ -3,8 +3,13 @@
 #![windows_subsystem = "windows"]
 
 mod draw;
+mod instance;
+#[cfg(target_os = "macos")]
+mod mac;
 mod paint;
+mod startup;
 mod state;
+mod tray;
 
 use draw::{BOLD, MONO, TEXT, baseline, text};
 use fltk::app;
@@ -16,14 +21,16 @@ use quickfs::config::{Config, Role};
 use quickfs::model::{Action, Model, Row};
 use quickfs::send;
 use state::{App, Field, Page};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::rc::Rc;
+use std::sync::mpsc;
 use std::time::Instant;
+use tray::{Tray, Wish};
 
 fn main() {
-    let app = app::App::default();
+    app::App::default();
     if cfg!(windows) {
         Font::set_font(TEXT, "Segoe UI");
         Font::set_font(BOLD, "BSegoe UI");
@@ -38,6 +45,21 @@ fn main() {
             return;
         }
     };
+
+    let quiet = std::env::args().any(|arg| arg == startup::QUIET);
+    if instance::hand_over(&config, quiet) {
+        return;
+    }
+    // Things happen on other threads, but only this one may touch the window.
+    let (wishes, wished) = mpsc::channel();
+    let wish = move |wish| {
+        let _ = wishes.send(wish);
+        app::awake();
+    };
+    let show = wish.clone();
+    // Without this, opening QuickFS again would just start another one.
+    let _ = instance::listen(&config, move || show(Wish::Open));
+    startup::refresh();
 
     let model = Model::start(config, app::awake);
     let network = model.network.clone();
@@ -56,23 +78,16 @@ fn main() {
     window.end();
     window.resizable(&canvas);
     window.size_range(280, 400, 0, 0);
+    let tray: Rc<RefCell<Option<Tray>>> = Rc::default();
+    let running = Rc::new(Cell::new(true));
     window.set_callback({
-        let state = state.clone();
+        let (state, tray, running) = (state.clone(), tray.clone(), running.clone());
         move |window| {
-            let question = {
-                let app = state.borrow();
-                let members = || app.config.members().is_ok_and(|members| !members.is_empty());
-                if app.busy() {
-                    Some("A transfer is still running. Quit and stop it?")
-                } else if app.config.role == Role::Server && members() {
-                    Some("Other devices use this one as their server. Quit anyway?")
-                } else {
-                    None
-                }
-            };
-            let quit = |question| dialog::choice2_default(question, "Keep going", "Quit", "");
-            if question.is_none_or(|question| quit(question) == Some(1)) {
-                window.hide();
+            let stays = state.borrow().config.tray;
+            if stays {
+                put_away(window, tray.borrow().as_ref());
+            } else if may_quit(window, &state) {
+                running.set(false);
             }
         }
     });
@@ -86,8 +101,39 @@ fn main() {
         let mut entry = entry.clone();
         move |canvas, event| handle(canvas, event, &state, &mut entry)
     });
-    window.show();
-    let _ = canvas.take_focus();
+    // SAFETY: this is the thread that uses the display from now on.
+    unsafe { app::open_display() };
+    #[cfg(target_os = "macos")]
+    mac::on_reopen({
+        let wish = wish.clone();
+        move || wish(Wish::Open)
+    });
+    let follow_tray = {
+        let (state, tray, before) = (state.clone(), tray.clone(), Cell::new(false));
+        move || {
+            let wanted = state.borrow().config.tray;
+            if before.replace(wanted) != wanted {
+                *tray.borrow_mut() = wanted.then(|| Tray::new(wish.clone())).flatten();
+            }
+        }
+    };
+    follow_tray();
+    if quiet && state.borrow().config.tray {
+        #[cfg(target_os = "macos")]
+        mac::show_in_dock(false);
+        // The desktop may still be starting too, but should have a tray soon.
+        let (mut window, tray) = (window.clone(), tray.clone());
+        app::add_timeout3(20.0, move |_| {
+            let hidden = tray.borrow().as_ref().is_some_and(Tray::is_visible);
+            if !hidden && !window.shown() {
+                window.show();
+                window.iconize();
+            }
+        });
+    } else {
+        window.show();
+        let _ = canvas.take_focus();
+    }
 
     app::add_timeout3(1.0, {
         let (state, canvas) = (state.clone(), canvas.clone());
@@ -99,7 +145,21 @@ fn main() {
         }
     });
 
-    while app.wait() {
+    while running.get() {
+        // Unlike `app.wait`, this goes on without a window.
+        let _ = app::wait_for(60.0);
+        while let Ok(wish) = wished.try_recv() {
+            match wish {
+                Wish::Open => bring_back(&mut window),
+                Wish::Quit => running.set(!may_quit(&mut window, &state)),
+            }
+        }
+        // From the menu of a Mac, which closed the window before.
+        if app::should_program_quit() {
+            app::program_should_quit(false);
+            running.set(!may_quit(&mut window, &state));
+        }
+        follow_tray();
         let mut changed = false;
         loop {
             let Some(message) = state.borrow().next() else { break };
@@ -107,15 +167,52 @@ fn main() {
             if state.borrow_mut().receive(message) {
                 // Someone is waiting for an answer, so come to the front.
                 entry.hide();
-                window.show();
+                bring_back(&mut window);
             }
         }
         if changed {
             repaint(&canvas);
         }
     }
+    window.hide();
+    *tray.borrow_mut() = None;
     // Worker threads still hold on to the network, so say goodbye explicitly.
     network.leave();
+}
+
+/// Closes the window, but nothing else.
+fn put_away(window: &mut window::Window, tray: Option<&Tray>) {
+    if tray.is_some_and(Tray::is_visible) {
+        window.hide();
+        #[cfg(target_os = "macos")]
+        mac::show_in_dock(false);
+    } else {
+        // There would be nothing left to click on.
+        window.iconize();
+    }
+}
+
+fn bring_back(window: &mut window::Window) {
+    #[cfg(target_os = "macos")]
+    mac::show_in_dock(true);
+    window.show();
+}
+
+/// Asks first if someone would miss QuickFS.
+fn may_quit(window: &mut window::Window, state: &Rc<RefCell<App>>) -> bool {
+    let question = {
+        let app = state.borrow();
+        let members = || app.config.members().is_ok_and(|members| !members.is_empty());
+        if app.busy() {
+            "A transfer is still running. Quit and stop it?"
+        } else if app.config.role == Role::Server && members() {
+            "Other devices use this one as their server. Quit anyway?"
+        } else {
+            return true;
+        }
+    };
+    bring_back(window);
+    dialog::choice2_default(question, "Keep going", "Quit", "") == Some(1)
 }
 
 /// Redraws everything: the text field sits on top of the canvas, so redrawing
@@ -244,8 +341,8 @@ fn handle(
                     app.first_row = app.first_row.saturating_add_signed(step).min(last);
                 }
                 Page::Settings => {
-                    let last = app.entries.len() - layout.entries.len();
-                    app.first_entry = app.first_entry.saturating_add_signed(step).min(last);
+                    let last = app.lines() - layout.lines.len();
+                    app.first_line = app.first_line.saturating_add_signed(step).min(last);
                 }
                 Page::Network => {}
             }
@@ -301,7 +398,10 @@ fn click(canvas: &frame::Frame, hit: Hit, state: &Rc<RefCell<App>>, entry: &mut 
         Hit::Nothing => {}
         Hit::Settings => {
             let mut app = state.borrow_mut();
-            app.page = if app.page == Page::Devices { Page::Settings } else { Page::Devices };
+            match app.page {
+                Page::Devices => app.open_settings(),
+                _ => app.page = Page::Devices,
+            }
         }
         Hit::Network => state.borrow_mut().page = Page::Network,
         Hit::Node(index) => state.borrow_mut().open_node(index),
@@ -362,6 +462,8 @@ fn click(canvas: &frame::Frame, hit: Hit, state: &Rc<RefCell<App>>, entry: &mut 
             }
         }
         Hit::Internet => state.borrow_mut().change(Model::toggle_internet),
+        Hit::Startup => state.borrow_mut().toggle_startup(),
+        Hit::Tray => state.borrow_mut().change(Model::toggle_tray),
         Hit::RemoveEntry(index) => state.borrow_mut().revoke(index),
     }
     repaint(canvas);

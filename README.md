@@ -61,6 +61,19 @@ The gear at the top opens the settings, where you choose the folder received fil
 (Downloads, unless you change it), take back the permission to send you files, turn off
 the connection to devices on other networks, and set up [your own server](#your-own-server).
 
+**Closing the window doesn't quit QuickFS.** It stays in the tray, or in the menu bar of a
+Mac, and keeps receiving files. Click the icon there to get the window back, or choose
+**Quit** in its menu. Two settings change this:
+
+- **Keep in tray when closed** is on at first. If you turn it off, closing the window quits
+  QuickFS.
+- **Start when you log in** is off at first. QuickFS then starts in the tray, without its
+  window.
+
+Some Linux desktops have no tray, such as GNOME without the
+[AppIndicator extension](https://extensions.gnome.org/extension/615/appindicator-support/).
+There, the window is minimized instead.
+
 Other devices on the network can see your device's name and ID, but can't send you
 anything without your yes.
 

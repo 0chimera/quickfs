@@ -26,6 +26,8 @@ pub struct Config {
     pub server: Option<ServerAddress>,
     /// Where a server keeps files for devices that are offline.
     pub letters: PathBuf,
+    /// Whether closing the window leaves QuickFS running.
+    pub tray: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -89,6 +91,11 @@ impl Config {
         Ok(config)
     }
 
+    /// Where all of this is stored.
+    pub fn folder(&self) -> &Path {
+        &self.folder
+    }
+
     pub fn open_in(folder: PathBuf) -> Result<Self> {
         fs::create_dir_all(&folder)?;
         let key = load_or_create_key(&folder.join("key"))?;
@@ -104,6 +111,7 @@ impl Config {
             role: Role::Client,
             server: None,
             letters: folder.join("letters"),
+            tray: true,
             folder,
         };
         config.load_settings()?;
@@ -145,13 +153,8 @@ impl Config {
                 }
             }
             "folder" if !value.is_empty() => self.downloads = PathBuf::from(value),
-            "internet" => {
-                self.internet = match value {
-                    "on" => true,
-                    "off" => false,
-                    _ => return Err("internet can be on or off".into()),
-                }
-            }
+            "internet" => self.internet = switch(key, value)?,
+            "tray" => self.tray = switch(key, value)?,
             "role" => {
                 self.role = match value {
                     "client" => Role::Client,
@@ -400,6 +403,14 @@ impl Config {
         fs::write(&temporary, text)?;
         fs::rename(&temporary, self.folder.join(file))?;
         Ok(())
+    }
+}
+
+fn switch(key: &str, value: &str) -> Result<bool> {
+    match value {
+        "on" => Ok(true),
+        "off" => Ok(false),
+        _ => Err(format!("{key} can be on or off").into()),
     }
 }
 
