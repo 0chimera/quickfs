@@ -186,7 +186,10 @@ fn unpack(archive: &Path, to: &Path) -> Result<PathBuf> {
         Some(windows) if cfg!(windows) => PathBuf::from(windows).join("System32").join("tar.exe"),
         _ => "tar".into(),
     };
-    let output = quietly(Command::new(tar).arg("-xf").arg(archive).arg("-C").arg(&to))?;
+    let mut command = Command::new(tar);
+    // For the administrator, it would keep the owner from where it was packed.
+    command.args(cfg!(target_os = "linux").then_some("--no-same-owner"));
+    let output = quietly(command.arg("-xf").arg(archive).arg("-C").arg(&to))?;
     if !output.status.success() {
         return Err("Can't unpack the new version".into());
     }
